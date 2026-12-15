@@ -1,0 +1,12 @@
+# PyInstaller 构建产物（可用 packaging/build.py 重新生成）
+build/
+dist/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# WorkBuddy 工作区数据
+.workbuddy/

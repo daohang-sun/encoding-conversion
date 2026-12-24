@@ -10,3 +10,6 @@ __pycache__/
 
 # WorkBuddy 工作区数据
 .workbuddy/
+
+# Ardot 设计过程临时截图
+.ardot_tmp/

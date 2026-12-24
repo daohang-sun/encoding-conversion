@@ -38,6 +38,20 @@ class TestLogging(unittest.TestCase):
                 handler.close()
                 logger.removeHandler(handler)
 
+    def test_reconfigure_updates_level_without_duplicate_handlers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            logger = core_log.configure_logging(log_dir, level=logging.INFO)
+            count = len(logger.handlers)
+            same = core_log.configure_logging(log_dir, level=logging.DEBUG)
+            self.assertIs(same, logger)
+            self.assertEqual(len(logger.handlers), count)
+            self.assertEqual(logger.level, logging.DEBUG)
+            self.assertTrue(all(h.level == logging.DEBUG for h in logger.handlers))
+            for handler in list(logger.handlers):
+                handler.close()
+                logger.removeHandler(handler)
+
 
 if __name__ == "__main__":
     unittest.main()

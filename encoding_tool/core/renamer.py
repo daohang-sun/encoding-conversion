@@ -8,14 +8,16 @@ import json
 import os
 import tempfile
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .. import config
 from .encodings import normalize
+from .fslock import LockTimeout, file_lock
 from .log import get_logger
-from .textio import to_long_path
+from .textio import replace_with_retry, to_long_path
 
 _log = get_logger("renamer")
 
@@ -26,6 +28,16 @@ _RESERVED_NAMES = {
 }
 _ILLEGAL_CHARS = set('<>:"|?*')
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+# 文件锁超时（秒）：写路径竞争时先等这么久，超时按失败路径处理
+_LOCK_TIMEOUT = 5.0
+# 读路径锁超时：比写短，避免界面线程被并发写长时间阻塞
+_READ_LOCK_TIMEOUT = 1.0
+# 撤销按钮状态探测：更短；超时直接退回缓存值
+_PROBE_LOCK_TIMEOUT = 0.5
+# 撤销日志读取硬上限：总字节 / 单行字节，超限截断并告警（防恶意 journal 撑爆内存）
+_JOURNAL_MAX_BYTES = 32 * 1024 * 1024
+_JOURNAL_MAX_LINE_BYTES = 4 * 1024 * 1024
 
 
 @dataclass
@@ -45,6 +57,9 @@ class ScanResult:
     warnings: list[str] = field(default_factory=list)
     skipped_dirs: int = 0
     scanned: int = 0
+    unchanged: int = 0
+    # 转换后名称与原名相同、无需处理的项；保留明细，供单文件编码覆盖来回切换时找回
+    unchanged_items: list[ScanItem] = field(default_factory=list)
     cancelled: bool = False
 
 
@@ -68,6 +83,9 @@ class ExecutionResult:
     success: list[tuple[str, str]] = field(default_factory=list)
     failed: list[tuple[str, str, str]] = field(default_factory=list)
     cancelled: bool = False
+    # 收尾撤销日志写入失败（锁竞争/磁盘被占用等）：重命名本身成功，
+    # 但本批可能无法撤销，调用方应提示用户
+    journal_write_failed: bool = False
 
 
 @dataclass
@@ -76,6 +94,8 @@ class UndoResult:
     failed: list[tuple[str, str, str]] = field(default_factory=list)
     batches_remaining: int = 0
     had_batch: bool = True
+    # 整体性失败原因（如锁超时「另一实例正在操作」）；为空表示按批次正常处理
+    error: str = ""
 
 
 def _norm_key(path: str) -> str:
@@ -156,7 +176,8 @@ def validate_new_name(new_name: str) -> tuple[bool, str]:
 
 
 def _process_name(full_path: str, name: str, is_dir: bool, src: str, dst: str,
-                  result: ScanResult, seen: set[str]) -> None:
+                  result: ScanResult, seen: set[str],
+                  overrides: dict[str, str] | None = None) -> None:
     key = _norm_key(full_path)
     if key in seen:
         return
@@ -164,7 +185,9 @@ def _process_name(full_path: str, name: str, is_dir: bool, src: str, dst: str,
     result.scanned += 1
     if not name:
         return
-    new_name, reason = convert_name(name, src, dst)
+    # 单文件诊断带回的编码只作用于该文件，不改变全局源编码
+    item_src = (overrides or {}).get(key) or src
+    new_name, reason = convert_name(name, item_src, dst)
     if new_name is None:
         result.failed.append(ScanItem(
             path=full_path, name=name, new_name=None, ok=False,
@@ -172,6 +195,11 @@ def _process_name(full_path: str, name: str, is_dir: bool, src: str, dst: str,
         ))
         return
     if new_name == name:
+        result.unchanged += 1
+        result.unchanged_items.append(ScanItem(
+            path=full_path, name=name, new_name=new_name, ok=True,
+            reason="", is_dir=is_dir,
+        ))
         return
     valid, why = validate_new_name(new_name)
     if not valid:
@@ -194,10 +222,16 @@ def scan(
     *,
     progress_cb=None,
     cancel_event=None,
+    overrides: dict[str, str] | None = None,
 ) -> ScanResult:
-    """扫描路径并按编码收集可转换项、失败项与警告。编码在开始时快照（B-09）。"""
+    """扫描路径并按编码收集可转换项、失败项与警告。编码在开始时快照（B-09）。
+
+    ``overrides`` 是 {规范化文件路径: 源编码} 的单文件覆盖表（来自文本诊断），
+    只影响对应文件的名称转换，不改变其余文件的全局源编码。
+    """
     src = normalize(src_encoding)
     dst = normalize(dst_encoding)
+    override_map = dict(overrides or {})
     result = ScanResult()
     seen: set[str] = set()
     seen_input: set[str] = set()
@@ -234,7 +268,7 @@ def scan(
             _log.warning("扫描时路径不存在: %s", path)
             continue
         if os.path.isfile(path):
-            _process_name(path, os.path.basename(path), False, src, dst, result, seen)
+            _process_name(path, os.path.basename(path), False, src, dst, result, seen, override_map)
             _progress(path)
             continue
         if not os.path.isdir(path):
@@ -246,7 +280,7 @@ def scan(
 
         root_name = os.path.basename(os.path.normpath(path))
         if root_name and root_name not in (".", ".."):
-            _process_name(path, root_name, True, src, dst, result, seen)
+            _process_name(path, root_name, True, src, dst, result, seen, override_map)
         _progress(path)
         if not recursive:
             continue
@@ -270,7 +304,7 @@ def scan(
                 if _is_reparse_point(full):
                     continue
                 kept_dirs.append(d)
-                _process_name(full, d, True, src, dst, result, seen)
+                _process_name(full, d, True, src, dst, result, seen, override_map)
             dirs[:] = kept_dirs
             for f in files:
                 if _cancelled():
@@ -279,7 +313,7 @@ def scan(
                 full = os.path.join(root_dir, f)
                 if _is_reparse_point(full):
                     continue
-                _process_name(full, f, False, src, dst, result, seen)
+                _process_name(full, f, False, src, dst, result, seen, override_map)
                 _progress(full)
             if result.cancelled:
                 break
@@ -467,18 +501,60 @@ def plan(items: list[ScanItem]) -> Plan:
 
 
 # ── 撤销日志（JSONL 持久化）────────────────────────────────────
+# 注意：_read_journal / _write_journal 是无锁私有原语，调用方必须已持有
+# file_lock（同路径读写共用一把锁）。锁不可重入嵌套，因此公开读写入口
+# 在最外层加锁一次，内部只调用本节的无锁原语。
+
+
 def _journal_file(journal_path: str | os.PathLike | None) -> Path:
     return Path(journal_path) if journal_path is not None else config.get_journal_path()
 
 
 def _read_journal(path: Path) -> list[dict]:
+    """读取撤销日志（调用方需持 file_lock）。
+
+    恶意/损坏的 journal（便携模式 U 盘场景）可能超大：总字节
+    ``_JOURNAL_MAX_BYTES``、单行 ``_JOURNAL_MAX_LINE_BYTES`` 硬上限，
+    超限截断并 warning；读入侧只保留最后 ``MAX_JOURNAL_BATCHES`` 批，
+    边读边丢，避免一次性占用过多内存。
+    """
     if not path.exists():
         return []
-    entries: list[dict] = []
+    entries: deque[dict] = deque(maxlen=config.MAX_JOURNAL_BATCHES)
+    total = 0
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
+        with path.open("rb") as fh:
+            while True:
+                raw = fh.readline(_JOURNAL_MAX_LINE_BYTES + 1)
+                if not raw:
+                    break
+                total += len(raw)
+                if total > _JOURNAL_MAX_BYTES:
+                    _log.warning(
+                        "撤销日志超过 %d 字节读取上限，已截断剩余内容",
+                        _JOURNAL_MAX_BYTES,
+                    )
+                    break
+                if len(raw) > _JOURNAL_MAX_LINE_BYTES:
+                    # 单行超限：丢弃该行余下部分（截断），不解析进内存
+                    _log.warning(
+                        "撤销日志单行超过 %d 字节，已截断丢弃该行",
+                        _JOURNAL_MAX_LINE_BYTES,
+                    )
+                    while raw and not raw.endswith(b"\n") and total <= _JOURNAL_MAX_BYTES:
+                        chunk = fh.readline(_JOURNAL_MAX_LINE_BYTES + 1)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        raw = chunk
+                    if total > _JOURNAL_MAX_BYTES:
+                        _log.warning(
+                            "撤销日志超过 %d 字节读取上限，已截断剩余内容",
+                            _JOURNAL_MAX_BYTES,
+                        )
+                        break
+                    continue
+                line = raw.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
                 try:
@@ -490,10 +566,15 @@ def _read_journal(path: Path) -> list[dict]:
                     entries.append(obj)
     except OSError as exc:
         _log.warning("读取撤销日志失败: %s", exc)
-    return entries
+    return list(entries)
 
 
 def _write_journal(path: Path, entries: list[dict]) -> None:
+    """原子写撤销日志（调用方需持 file_lock）。
+
+    ``os.replace`` 在 Windows 上遇目标被读者占用会报 PermissionError
+    （WinError 5），这里做短退避重试；仍失败则抛出，由调用方感知。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [json.dumps(entry, ensure_ascii=False) for entry in entries]
     data = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
@@ -503,7 +584,7 @@ def _write_journal(path: Path, entries: list[dict]) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, str(path))
+        replace_with_retry(tmp_path, str(path))
     except Exception:
         try:
             os.unlink(tmp_path)
@@ -514,26 +595,91 @@ def _write_journal(path: Path, entries: list[dict]) -> None:
 
 def append_journal(batch: list[tuple[str, str]],
                    journal_path: str | os.PathLike | None = None) -> None:
-    """追加一批成功重命名记录，超出上限裁剪旧批次（B-19）。"""
+    """追加一批成功重命名记录，超出上限裁剪旧批次（B-19）。
+
+    持锁读-改-写；锁竞争（LockTimeout）时重试一次，仍失败则抛出。
+    """
     if not batch:
         return
     path = _journal_file(journal_path)
-    entries = _read_journal(path)
-    entries.append({
-        "ts": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
-        "batch": [[old, new] for old, new in batch],
-    })
-    if len(entries) > config.MAX_JOURNAL_BATCHES:
-        entries = entries[-config.MAX_JOURNAL_BATCHES:]
-    _write_journal(path, entries)
+
+    def _run() -> None:
+        with file_lock(path, timeout=_LOCK_TIMEOUT):
+            entries = _read_journal(path)
+            entries.append({
+                "ts": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+                "batch": [[old, new] for old, new in batch],
+            })
+            if len(entries) > config.MAX_JOURNAL_BATCHES:
+                entries = entries[-config.MAX_JOURNAL_BATCHES:]
+            _write_journal(path, entries)
+
+    try:
+        _run()
+    except LockTimeout:
+        _run()  # 写路径竞争重试一次；仍失败向上抛
 
 
 def load_journal(journal_path: str | os.PathLike | None = None) -> list[dict]:
-    return _read_journal(_journal_file(journal_path))
+    """读取撤销日志（持同一把文件锁；绝不无锁裸读）。
+
+    锁竞争超时按空日志处理并记 warning，避免把 LockTimeout 抛给界面线程。
+    """
+    path = _journal_file(journal_path)
+    try:
+        with file_lock(path, timeout=_READ_LOCK_TIMEOUT):
+            return _read_journal(path)
+    except LockTimeout:
+        _log.warning("读取撤销日志超时（另一实例正在操作），按空日志处理: %s", path)
+        return []
+
+
+# 撤销可用性探测缓存：键为 (路径, inode, mtime, size)。日志每次写入都走
+# os.replace 生成新文件，inode / mtime / size 必然变化，因此缓存不会读到过期
+# 结果；用于界面频繁刷新按钮状态。
+_undo_probe_cache: tuple[tuple[str, int, float, int], bool] | None = None
+
+
+def has_undoable_batch(journal_path: str | os.PathLike | None = None) -> bool:
+    """是否存在可撤销批次（不修改日志；持锁快速读取）。
+
+    界面每次刷新控件状态都会调用，因此按 (路径, inode, mtime, size) 缓存解析
+    结果，只有日志真的变化时才重新读取。锁竞争时使用较短超时
+    （``_PROBE_LOCK_TIMEOUT``），超时退回缓存值（无缓存按 False），
+    绝不无锁读取，也不长时间阻塞界面线程。
+    """
+    global _undo_probe_cache
+    path = _journal_file(journal_path)
+    try:
+        with file_lock(path, timeout=_PROBE_LOCK_TIMEOUT):
+            try:
+                stat = path.stat()
+            except OSError:
+                _undo_probe_cache = None
+                return False
+            key = (str(path), stat.st_ino, stat.st_mtime, stat.st_size)
+            cached = _undo_probe_cache
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            entries = _read_journal(path)
+            available = any(
+                isinstance(entry.get("batch"), list) and entry["batch"] for entry in entries
+            )
+            _undo_probe_cache = (key, available)
+            return available
+    except LockTimeout:
+        cached = _undo_probe_cache
+        if cached is not None and cached[0][0] == str(path):
+            return cached[1]
+        return False
 
 
 def _last_batch(path: Path) -> tuple[list[dict], list[tuple[str, str]]] | None:
-    """读取最后一批记录但不删除，返回 (全部条目, 最后一批)。"""
+    """读取最后一批记录但不删除，返回 (全部条目, 最后一批)。调用方需持锁。
+
+    只接受 pair 中两个元素都是 str 的条目——直接 ``str()`` 会把整数/None
+    变成相对路径（H1），非 str 元素整对丢弃。
+    """
     entries = _read_journal(path)
     if not entries:
         return None
@@ -541,7 +687,10 @@ def _last_batch(path: Path) -> tuple[list[dict], list[tuple[str, str]]] | None:
     batch: list[tuple[str, str]] = []
     for pair in last.get("batch", []):
         if isinstance(pair, (list, tuple)) and len(pair) == 2:
-            batch.append((str(pair[0]), str(pair[1])))
+            old, new = pair[0], pair[1]
+            if not (isinstance(old, str) and isinstance(new, str)):
+                continue
+            batch.append((old, new))
     return entries, batch
 
 
@@ -558,27 +707,37 @@ def _upsert_execution_entry(
     ``token`` 的条目，后续增量落盘与最终收尾都原地更新同一条，避免把一次
     执行拆成多个可撤销批次。进程被强杀时，文件中会留下最后一次增量落盘的
     已完成项，重启后仍可撤销。
+
+    持锁读-改-写；锁竞争（LockTimeout）时重试一次，仍失败则抛出，
+    由 ``execute`` 的 flush 感知并标记 ``journal_write_failed``。
     """
-    entries = _read_journal(path)
-    entry: dict = {
-        "ts": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
-        "batch": [[old, new] for old, new in batch],
-    }
-    if not finished:
-        entry["token"] = token
-        entry["partial"] = True
-    idx = None
-    for i in range(len(entries) - 1, -1, -1):
-        if entries[i].get("token") == token:
-            idx = i
-            break
-    if idx is None:
-        entries.append(entry)
-    else:
-        entries[idx] = entry
-    if len(entries) > config.MAX_JOURNAL_BATCHES:
-        entries = entries[-config.MAX_JOURNAL_BATCHES:]
-    _write_journal(path, entries)
+    def _run() -> None:
+        with file_lock(path, timeout=_LOCK_TIMEOUT):
+            entries = _read_journal(path)
+            entry: dict = {
+                "ts": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+                "batch": [[old, new] for old, new in batch],
+            }
+            if not finished:
+                entry["token"] = token
+                entry["partial"] = True
+            idx = None
+            for i in range(len(entries) - 1, -1, -1):
+                if entries[i].get("token") == token:
+                    idx = i
+                    break
+            if idx is None:
+                entries.append(entry)
+            else:
+                entries[idx] = entry
+            if len(entries) > config.MAX_JOURNAL_BATCHES:
+                entries = entries[-config.MAX_JOURNAL_BATCHES:]
+            _write_journal(path, entries)
+
+    try:
+        _run()
+    except LockTimeout:
+        _run()  # 写路径竞争重试一次；仍失败向上抛
 
 
 def execute(
@@ -606,11 +765,13 @@ def execute(
     token = f"{os.getpid()}-{time.time_ns()}"
     interval = max(1, int(config.JOURNAL_FLUSH_INTERVAL))
 
-    def _flush(finished: bool) -> None:
+    def _flush(finished: bool) -> bool:
         try:
             _upsert_execution_entry(journal, token, batch, finished=finished)
+            return True
         except Exception as exc:
             _log.error("写入撤销日志失败: %s", exc)
+            return False
 
     for idx, planned in enumerate(ready):
         if cancel_event is not None and cancel_event.is_set():
@@ -634,8 +795,29 @@ def execute(
             except Exception:
                 pass
     if batch:
-        _flush(finished=True)
+        # 最后一次收尾落盘必须让调用方可感知失败（M1）：
+        # 中途增量失败但收尾成功时日志仍完整，不置位
+        if not _flush(finished=True):
+            result.journal_write_failed = True
     return result
+
+
+def _validate_undo_pair(old_path: str, new_path: str) -> str | None:
+    """校验 journal 中一对撤销路径；返回 None 表示合法，否则返回拒绝原因。
+
+    journal 可能来自被篡改的便携数据（U 盘场景），直接信任其中的路径会
+    引导工具把任意同卷文件改名。本工具所有真实重命名都发生在同一目录，
+    因此「两侧都是绝对路径 + 同目录 + 原文件名合法」是结构性不变量，
+    不满足即跳过该项，绝不执行 os.rename。
+    """
+    if not (os.path.isabs(old_path) and os.path.isabs(new_path)):
+        return "日志路径不是绝对路径，已拒绝执行"
+    if os.path.normcase(os.path.dirname(old_path)) != os.path.normcase(os.path.dirname(new_path)):
+        return "日志记录的两个路径不在同一目录，已拒绝执行"
+    ok, why = validate_new_name(os.path.basename(old_path))
+    if not ok:
+        return f"日志记录的原文件名非法（{why}），已拒绝执行"
+    return None
 
 
 def undo_last(
@@ -645,10 +827,26 @@ def undo_last(
 ) -> UndoResult:
     """撤销最近一批重命名（保持 reversed 顺序：先父后子），逐项预检。
 
-    日志条目在撤销动作完成之后才移除：若中途崩溃或被取消，记录仍然保留，
-    用户可以重新发起撤销（已恢复的项会安全地报告"目标不存在"）。
+    只有整批全部成功时才移除该条日志；若部分项目撤销失败，失败项按原批次顺序
+    组成一条新记录保留在日志末尾，再次撤销即只重试这些失败项，不会误撤更早的
+    批次。撤销全程持有跨进程文件锁，避免多个实例并发撤销同一批。
+
+    每对路径执行前先做结构校验（H1：绝对路径 / 同目录 / 原文件名合法），
+    不合格的条目跳过并计入 ``failed``，不触碰文件系统。锁竞争超时时不执行
+    任何改名，返回带 ``error``（「另一实例正在操作」）的失败结果。
     """
     path = _journal_file(journal_path)
+    try:
+        with file_lock(path, timeout=_LOCK_TIMEOUT):
+            return _undo_last_locked(path, progress_cb)
+    except LockTimeout:
+        reason = "另一实例正在操作，未能获取撤销日志锁，请稍后重试"
+        _log.warning("撤销失败: %s", reason)
+        return UndoResult(had_batch=False, batches_remaining=0, error=reason)
+
+
+def _undo_last_locked(path: Path, progress_cb=None) -> UndoResult:
+    """持锁执行撤销（调用方需已持有 file_lock）。"""
     loaded = _last_batch(path)
     if loaded is None:
         return UndoResult(had_batch=False, batches_remaining=0)
@@ -656,34 +854,53 @@ def undo_last(
     result = UndoResult(had_batch=True)
     total = len(batch)
     for idx, (old_path, new_path) in enumerate(reversed(batch)):
-        old_long = to_long_path(old_path)
-        new_long = to_long_path(new_path)
-        if not os.path.lexists(new_long):
-            reason = "目标不存在（可能已被外部移动或修改）"
-            result.failed.append((old_path, new_path, reason))
-            _log.error("撤销失败: %s -> %s (%s)", new_path, old_path, reason)
-        elif os.path.lexists(old_long) and os.path.normcase(old_path) != os.path.normcase(new_path):
-            reason = "原名已存在，无法恢复"
-            result.failed.append((old_path, new_path, reason))
-            _log.error("撤销失败: %s -> %s (%s)", new_path, old_path, reason)
+        invalid = _validate_undo_pair(old_path, new_path)
+        if invalid is not None:
+            # H1：不可信条目直接跳过，不进入任何 os.rename 分支
+            result.failed.append((old_path, new_path, invalid))
+            _log.error("撤销跳过: %s -> %s (%s)", new_path, old_path, invalid)
         else:
-            try:
-                os.rename(new_long, old_long)
-                result.restored.append((new_path, old_path))
-                _log.info("撤销成功: %s -> %s", new_path, old_path)
-            except Exception as exc:
-                reason = str(exc)
+            old_long = to_long_path(old_path)
+            new_long = to_long_path(new_path)
+            if not os.path.lexists(new_long):
+                reason = "目标不存在（可能已被外部移动或修改）"
                 result.failed.append((old_path, new_path, reason))
                 _log.error("撤销失败: %s -> %s (%s)", new_path, old_path, reason)
+            elif os.path.lexists(old_long) and os.path.normcase(old_path) != os.path.normcase(new_path):
+                reason = "原名已存在，无法恢复"
+                result.failed.append((old_path, new_path, reason))
+                _log.error("撤销失败: %s -> %s (%s)", new_path, old_path, reason)
+            else:
+                try:
+                    os.rename(new_long, old_long)
+                    result.restored.append((new_path, old_path))
+                    _log.info("撤销成功: %s -> %s", new_path, old_path)
+                except Exception as exc:
+                    reason = str(exc)
+                    result.failed.append((old_path, new_path, reason))
+                    _log.error("撤销失败: %s -> %s (%s)", new_path, old_path, reason)
         if progress_cb is not None:
             try:
                 progress_cb(idx + 1, total, new_path)
             except Exception:
                 pass
 
-    remaining = entries[:-1]
+    if not result.failed:
+        remaining = entries[:-1]
+    elif len(result.failed) >= total:
+        remaining = entries
+    else:
+        failed_keys = {(old, new) for old, new, _reason in result.failed}
+        failed_pairs = [[old, new] for old, new in batch
+                        if (old, new) in failed_keys]
+        kept = dict(entries[-1])
+        kept["batch"] = failed_pairs
+        kept.pop("token", None)
+        kept.pop("partial", None)
+        remaining = entries[:-1] + [kept]
     try:
-        _write_journal(path, remaining)
+        if remaining != entries:
+            _write_journal(path, remaining)
     except Exception as exc:
         _log.error("更新撤销日志失败，本批记录仍保留: %s", exc)
         remaining = entries

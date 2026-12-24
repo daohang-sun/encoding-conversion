@@ -32,7 +32,12 @@ def app_icon_path() -> Path | None:
 
 
 def apply_app_icon(root) -> None:
-    """设置窗口左上角与 Windows 任务栏使用的图标。"""
+    """设置窗口左上角（标题栏）与 Windows 任务栏使用的图标。
+
+    Tk 的 iconbitmap 只按默认尺寸取图标，在高 DPI 下容易被系统放大发虚；
+    Windows 下再按系统小 / 大图标尺寸显式 LoadImage 并 WM_SETICON，
+    让标题栏与任务栏都拿到与目标像素一一对应的清晰帧。
+    """
     icon = app_icon_path()
     if icon is None:
         _log.warning("未找到程序图标，窗口将使用系统默认图标")
@@ -43,6 +48,102 @@ def apply_app_icon(root) -> None:
     except Exception as exc:
         # 非 Windows 或部分 Tk 构建不支持 iconbitmap，不影响功能。
         _log.info("设置窗口图标失败: %s", exc)
+    if sys.platform == "win32":
+        try:
+            _apply_win32_icons(root, str(icon))
+        except Exception as exc:
+            _log.info("Win32 图标设置回退到 Tk 默认: %s", exc)
+
+
+def _setup_user32_types(user32) -> None:
+    """为 user32 调用补全参数 / 返回类型（64 位下句柄与指针不被截断）。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        hmonitor = getattr(wintypes, "HMONITOR", wintypes.HANDLE)
+        hicon = getattr(wintypes, "HICON", wintypes.HANDLE)
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        user32.GetSystemMetrics.restype = ctypes.c_int
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = hmonitor
+        user32.GetMonitorInfoW.argtypes = [hmonitor, ctypes.c_void_p]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+        user32.SystemParametersInfoW.argtypes = [
+            wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT,
+        ]
+        user32.SystemParametersInfoW.restype = wintypes.BOOL
+        user32.DestroyIcon.argtypes = [hicon]
+        user32.DestroyIcon.restype = wintypes.BOOL
+    except Exception:
+        pass
+
+
+def _apply_win32_icons(root, icon_path: str) -> None:
+    """按系统 DPI 对应的小 / 大图标尺寸，把 app.ico 的精确帧挂到窗口上。"""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    _setup_user32_types(user32)
+    try:
+        shell32 = ctypes.windll.shell32
+        # 任务栏固定使用本应用自己的图标分组（避免被合并进 Python 图标）
+        shell32.SetCurrentProcessExplicitAppUserModelID("EncodingTool.Desktop")
+    except Exception:
+        pass
+
+    user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    user32.LoadImageW.restype = wintypes.HANDLE
+    user32.SendMessageW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+    ]
+    user32.SendMessageW.restype = wintypes.LPARAM
+
+    # TkTopLevel 才是带标题栏 / 任务栏按钮的顶层窗口（winfo_id 是内部 TkChild）
+    hwnd = 0
+    try:
+        hwnd = int(root.wm_frame(), 16)
+    except Exception:
+        try:
+            hwnd = int(user32.GetParent(root.winfo_id()) or 0)
+        except Exception:
+            hwnd = 0
+    if not hwnd:
+        return
+
+    # SM_CXSMICON=49（标题栏 / 任务栏小图标），SM_CXICON=11（Alt+Tab / 大图标）
+    cx_small = int(user32.GetSystemMetrics(49) or 16)
+    cx_big = int(user32.GetSystemMetrics(11) or 32)
+    IMAGE_ICON = 1
+    LR_LOADFROMFILE = 0x10
+    WM_SETICON = 0x0080
+    ICON_SMALL, ICON_BIG = 0, 1
+
+    loaded = []
+    for size, kind in ((cx_small, ICON_SMALL), (cx_big, ICON_BIG)):
+        handle = user32.LoadImageW(
+            None, icon_path, IMAGE_ICON, size, size, LR_LOADFROMFILE,
+        )
+        if not handle:
+            continue
+        user32.SendMessageW(hwnd, WM_SETICON, kind, handle)
+        loaded.append(handle)
+    if loaded:
+        # 窗口已改挂新图标：释放上一次重建遗留的旧 HICON，避免句柄累积泄漏
+        prev = getattr(root, "_app_hicons", None)
+        if isinstance(prev, list):
+            for old in prev:
+                try:
+                    user32.DestroyIcon(old)
+                except Exception:
+                    pass
+        root._app_hicons = loaded
 
 
 _dpi_level_cache: str | None = None
@@ -115,6 +216,7 @@ def get_dpi_scale(root) -> float:
             from ctypes import wintypes
 
             user32 = ctypes.windll.user32
+            _setup_user32_types(user32)
             get_dpi_for_window = getattr(user32, "GetDpiForWindow", None)
             if get_dpi_for_window is not None:
                 get_dpi_for_window.argtypes = [wintypes.HWND]
@@ -150,6 +252,7 @@ def get_work_area(root) -> tuple[int, int, int, int]:
 
             root.update_idletasks()
             user32 = ctypes.windll.user32
+            _setup_user32_types(user32)
             hwnd = root.winfo_id()
             parent = user32.GetParent(hwnd)
             hwnd_use = parent or hwnd
@@ -232,7 +335,7 @@ class Theme:
             background=Colors.BG_CARD,
             foreground=Colors.TEXT_PRIMARY,
             fieldbackground=Colors.BG_CARD,
-            rowheight=self.px(36),
+            rowheight=self.px(38),
             font=self.fonts["body"],
             borderwidth=0,
             relief="flat",
@@ -242,12 +345,12 @@ class Theme:
             font=self.fonts["small_bold"],
             foreground=Colors.TEXT_MUTED,
             background=Colors.TREE_HEADING_BG,
-            bordercolor=Colors.TREE_HEADING_BG,
-            lightcolor=Colors.TREE_HEADING_BG,
-            darkcolor=Colors.TREE_HEADING_BG,
+            bordercolor=Colors.BORDER_LIGHT,
+            lightcolor=Colors.BORDER_LIGHT,
+            darkcolor=Colors.BORDER_LIGHT,
             borderwidth=0,
             relief="flat",
-            padding=(self.px(8), self.px(9)),
+            padding=(self.px(10), self.px(10)),
         )
         style.map(
             "Work.Treeview",
@@ -256,40 +359,44 @@ class Theme:
         )
         style.map(
             "Work.Treeview.Heading",
-            background=[("active", Colors.TAB_HOVER)],
+            background=[("active", Colors.BG_SUBTLE)],
         )
 
         # 下拉框
         style.configure(
             "TCombobox",
             font=self.fonts["body"],
-            fieldbackground=Colors.BG_CARD,
-            background=Colors.BG_CARD,
+            fieldbackground=Colors.FIELD_BG,
+            background=Colors.FIELD_BG,
             foreground=Colors.TEXT_PRIMARY,
-            arrowcolor=Colors.TEXT_MUTED,
-            bordercolor=Colors.BORDER_STRONG,
-            lightcolor=Colors.BG_CARD,
-            darkcolor=Colors.BG_CARD,
-            padding=(self.px(8), self.px(4)),
-            arrowsize=self.px(12),
+            arrowcolor=Colors.TEXT_SECONDARY,
+            bordercolor=Colors.BORDER,
+            lightcolor=Colors.FIELD_BG,
+            darkcolor=Colors.FIELD_BG,
+            padding=(self.px(9), self.px(4)),
+            arrowsize=self.px(10),
+            relief="flat",
         )
         style.map(
             "TCombobox",
-            fieldbackground=[("readonly", Colors.BG_CARD), ("disabled", Colors.BG_SUBTLE)],
+            fieldbackground=[("readonly", Colors.FIELD_BG), ("disabled", Colors.BG_SUBTLE)],
             foreground=[("readonly", Colors.TEXT_PRIMARY), ("disabled", Colors.TEXT_FAINT)],
-            background=[("active", Colors.BG_CARD), ("disabled", Colors.BG_SUBTLE)],
-            selectbackground=[("readonly", Colors.BG_CARD)],
+            background=[("active", Colors.FIELD_BG), ("disabled", Colors.BG_SUBTLE)],
+            selectbackground=[("readonly", Colors.FIELD_BG)],
             selectforeground=[("readonly", Colors.TEXT_PRIMARY)],
-            bordercolor=[("focus", Colors.PRIMARY), ("disabled", Colors.BORDER)],
+            bordercolor=[("focus", Colors.PRIMARY_SOFT_BORDER), ("active", Colors.BORDER_STRONG),
+                         ("disabled", Colors.BORDER)],
+            lightcolor=[("readonly", Colors.FIELD_BG), ("disabled", Colors.BG_SUBTLE)],
+            darkcolor=[("readonly", Colors.FIELD_BG), ("disabled", Colors.BG_SUBTLE)],
             arrowcolor=[("disabled", Colors.TEXT_FAINT)],
         )
 
         # 进度条（仅状态栏使用）
         style.configure(
             "Work.Horizontal.TProgressbar",
-            troughcolor=Colors.BORDER,
+            troughcolor=Colors.BG_SUBTLE,
             background=Colors.PRIMARY,
-            bordercolor=Colors.BORDER,
+            bordercolor=Colors.BG_SUBTLE,
             lightcolor=Colors.PRIMARY,
             darkcolor=Colors.PRIMARY,
             thickness=self.px(6),
@@ -300,21 +407,21 @@ class Theme:
             name = f"Work.{orient}.TScrollbar"
             style.configure(
                 name,
-                width=self.px(10),
+                width=self.px(9),
                 background=Colors.BORDER_STRONG,
                 troughcolor=Colors.BG_CARD,
                 bordercolor=Colors.BG_CARD,
                 lightcolor=Colors.BORDER_STRONG,
                 darkcolor=Colors.BORDER_STRONG,
                 arrowcolor=Colors.TEXT_MUTED,
-                arrowsize=self.px(10),
+                arrowsize=self.px(8),
                 gripcount=0,
                 borderwidth=0,
                 relief="flat",
             )
             style.map(
                 name,
-                background=[("active", Colors.TEXT_FAINT), ("pressed", Colors.PRIMARY)],
+                background=[("active", Colors.TEXT_MUTED), ("pressed", Colors.PRIMARY)],
             )
 
 
@@ -330,8 +437,10 @@ def initial_window_size(root, theme: Theme, need_w: int = 1360, need_h: int = 88
     x = left + max(0, (work_w - width) // 2)
     y = top + max(0, (work_h - height) // 2)
     root.geometry(f"{width}x{height}+{x}+{y}")
-    # 最小尺寸必须随工作区收敛，否则 800×600 屏幕下窗口被撑出可视区域；
-    # 各页面自身负责在窄窗口下重排（换行 / 上下布局）。
-    min_w = min(theme.px(720), int(work_w * 0.9), width)
-    min_h = min(theme.px(460), int(work_h * 0.9), height)
-    root.minsize(max(theme.px(560), min_w), max(theme.px(380), min_h))
+    # 最小尺寸必须随工作区收敛，否则小屏幕下窗口被撑出可视区域。
+    # 下限按各页面实际占用推算：左侧导航栏 216 + 右侧上下文栏 170 + 诊断页
+    # 左栏 236 + 预览区最小可读宽度 300 + 各处内边距约 78 ≈ 1000 逻辑像素。
+    # 低于这个宽度预览区会被压成一条缝；窄于工作区时仍按工作区收敛。
+    min_w = min(theme.px(1000), int(work_w * 0.9), width)
+    min_h = min(theme.px(560), int(work_h * 0.9), height)
+    root.minsize(max(theme.px(720), min_w), max(theme.px(460), min_h))

@@ -124,9 +124,78 @@ class TestTextIO(unittest.TestCase):
         short = textio.to_long_path("C:\\a.txt")
         self.assertEqual(short, "C:\\a.txt")
 
+    def test_atomic_write_long_path(self):
+        """目标目录绝对路径超过 MAX_PATH 时，原子写（临时文件 + 替换）仍应成功。"""
+        if os.name != "nt":
+            self.skipTest("Windows 长路径场景")
+        import shutil
+
+        base = tempfile.mkdtemp(prefix="et_long_")
+        try:
+            long_dir = os.path.join(base, "a" * 60, "b" * 60, "c" * 60, "d" * 60)
+            self.assertGreater(len(os.path.abspath(long_dir)), 260)
+            os.makedirs(textio.to_long_path(long_dir))
+            dest = os.path.join(long_dir, "长文件名.txt")
+            self.assertGreater(len(os.path.abspath(dest)), 260)
+            textio.atomic_write_bytes(dest, "内容".encode("utf-8"))
+            with open(textio.to_long_path(dest), "rb") as fh:
+                self.assertEqual(fh.read(), "内容".encode("utf-8"))
+            # 覆盖写也可用
+            textio.atomic_write_bytes(dest, b"second")
+            self.assertEqual(textio.read_all(dest), b"second")
+            shutil.rmtree(textio.to_long_path(os.path.abspath(long_dir)))
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
     def test_human_size(self):
         self.assertEqual(textio.human_size(512), "512 B")
         self.assertEqual(textio.human_size(2048), "2.0 KB")
+
+    def test_replace_with_retry_success_first_try(self):
+        src = self.tmp / "r_src.txt"
+        dest = self.tmp / "r_dest.txt"
+        src.write_bytes(b"new")
+        dest.write_bytes(b"old")
+        textio.replace_with_retry(src, dest)
+        self.assertEqual(dest.read_bytes(), b"new")
+        self.assertFalse(src.exists())
+
+    def test_replace_with_retry_recovers_after_transient_failure(self):
+        """Windows 上目标被读者打开时 os.replace 报 WinError 5，短退避重试应恢复（M1）。"""
+        src = self.tmp / "s.txt"
+        dest = self.tmp / "d.txt"
+        src.write_bytes(b"new")
+        dest.write_bytes(b"old")
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky_replace(a, b):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise PermissionError(13, "目标被占用", b)
+            return real_replace(a, b)
+
+        with mock.patch("encoding_tool.core.textio.os.replace", side_effect=flaky_replace), \
+                mock.patch("encoding_tool.core.textio.time.sleep") as sleep:
+            textio.replace_with_retry(src, dest)
+        self.assertEqual(calls["n"], 3)          # 失败 2 次 + 成功 1 次
+        self.assertEqual(sleep.call_count, 2)    # 两次退避
+        self.assertEqual(dest.read_bytes(), b"new")
+
+    def test_replace_with_retry_raises_after_exhausting_retries(self):
+        src = self.tmp / "s2.txt"
+        dest = self.tmp / "d2.txt"
+        src.write_bytes(b"new")
+        dest.write_bytes(b"old")
+        with mock.patch(
+            "encoding_tool.core.textio.os.replace",
+            side_effect=PermissionError(13, "目标被占用", str(dest)),
+        ) as replace, mock.patch("encoding_tool.core.textio.time.sleep"):
+            with self.assertRaises(PermissionError):
+                textio.replace_with_retry(src, dest)
+        # 首次 + 3 次退避重试
+        self.assertEqual(replace.call_count, 4)
+        self.assertEqual(dest.read_bytes(), b"old")
 
 
 if __name__ == "__main__":

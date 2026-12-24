@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -106,6 +107,32 @@ class TestScan(unittest.TestCase):
             res = renamer.scan([str(self.root)], True, "latin-1", "utf-8")
         self.assertTrue(res.warnings)
         self.assertGreaterEqual(res.skipped_dirs, 1)
+
+    def test_unchanged_count_and_per_file_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ascii_file = os.path.join(tmp, "readme.txt")
+            latin_file = os.path.join(tmp, "Ã©.txt")
+            for path in (ascii_file, latin_file):
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("x")
+            key = os.path.normcase(os.path.realpath(latin_file))
+            result = renamer.scan(
+                [ascii_file, latin_file], False, "gbk", "utf-8",
+                overrides={key: "latin-1"},
+            )
+            self.assertEqual(result.unchanged, 1)
+            self.assertEqual(result.failed, [])
+            self.assertEqual(
+                [(item.name, item.new_name) for item in result.unchanged_items],
+                [("readme.txt", "readme.txt")],
+            )
+            names = {item.name: item.new_name for item in result.items}
+            self.assertEqual(names.get("Ã©.txt"), "é.txt")
+
+            # 没有覆盖时，该文件名按全局源编码 gbk 解析应失败或不变，不再产出 é.txt
+            plain = renamer.scan([ascii_file, latin_file], False, "gbk", "utf-8")
+            plain_names = {item.name: item.new_name for item in plain.items}
+            self.assertNotEqual(plain_names.get("Ã©.txt"), "é.txt")
 
     def test_encoding_snapshot(self):
         # 扫描过程中修改外部变量不会影响已快照的编码
@@ -251,6 +278,29 @@ class TestExecuteUndo(unittest.TestCase):
         res = renamer.undo_last(journal_path=self.journal)
         self.assertFalse(res.had_batch)
 
+    def test_has_undoable_batch_tracks_journal_changes(self):
+        """撤销按钮的可用性探测必须跟随日志变化，且不修改日志。"""
+        self.assertFalse(renamer.has_undoable_batch(self.journal))
+
+        src = self.root / "Ã©.txt"
+        src.write_text("x", encoding="utf-8")
+        res = renamer.scan([str(src)], False, "latin-1", "utf-8")
+        plan = renamer.plan(res.items)
+        ex = renamer.execute(plan, journal_path=self.journal)
+        self.assertEqual(len(ex.success), 1)
+        self.assertTrue(renamer.has_undoable_batch(self.journal))
+
+        undo = renamer.undo_last(journal_path=self.journal)
+        self.assertTrue(undo.had_batch)
+        self.assertFalse(renamer.has_undoable_batch(self.journal))
+
+    def test_has_undoable_batch_ignores_empty_batch(self):
+        self.journal.write_text(
+            json.dumps({"ts": "2026-01-01T00:00:00+08:00", "batch": []}),
+            encoding="utf-8",
+        )
+        self.assertFalse(renamer.has_undoable_batch(self.journal))
+
     def test_undo_target_externally_changed(self):
         src = self.root / "Ã©.txt"
         src.write_text("x", encoding="utf-8")
@@ -379,6 +429,322 @@ class TestExecuteUndo(unittest.TestCase):
         self.assertEqual(len(entries[0]["batch"]), 60)
         self.assertNotIn("partial", entries[0])
         self.assertNotIn("token", entries[0])
+
+    def test_undo_partial_failure_keeps_only_failed_entries(self):
+        """部分项撤销失败时，只保留失败项记录；再次撤销仅重试失败项。"""
+        paths = []
+        for name in ("Ã©a.txt", "Ã©b.txt", "Ã©c.txt"):
+            p = self.root / name
+            p.write_text("x", encoding="utf-8")
+            paths.append(str(p))
+        res = renamer.scan(paths, False, "latin-1", "utf-8")
+        ex = renamer.execute(renamer.plan(res.items), journal_path=self.journal)
+        self.assertEqual(len(ex.success), 3)
+        new_c = self.root / "éc.txt"
+        self.assertTrue(new_c.exists())
+        new_c.unlink()  # 模拟外部删除：该项撤销会失败
+
+        undo = renamer.undo_last(journal_path=self.journal)
+        self.assertEqual(len(undo.restored), 2)
+        self.assertEqual(len(undo.failed), 1)
+        self.assertEqual(undo.failed[0][1], str(new_c))
+        entries = renamer.load_journal(self.journal)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["batch"], [[undo.failed[0][0], undo.failed[0][1]]])
+        self.assertEqual(undo.batches_remaining, 1)
+
+        # 再次撤销：只尝试这个失败项，不会误撤更早批次，也不会碰已恢复的项
+        again = renamer.undo_last(journal_path=self.journal)
+        self.assertTrue(again.had_batch)
+        self.assertEqual(len(again.restored), 0)
+        self.assertEqual(len(again.failed), 1)
+        self.assertEqual(again.batches_remaining, 1)
+        self.assertTrue((self.root / "Ã©a.txt").exists())
+        self.assertTrue((self.root / "Ã©b.txt").exists())
+
+        # 目标放回后可重试成功，记录才被移除
+        new_c.write_text("x", encoding="utf-8")
+        retry = renamer.undo_last(journal_path=self.journal)
+        self.assertEqual(len(retry.restored), 1)
+        self.assertEqual(len(retry.failed), 0)
+        self.assertEqual(retry.batches_remaining, 0)
+        self.assertTrue((self.root / "Ã©c.txt").exists())
+        self.assertEqual(renamer.load_journal(self.journal), [])
+
+
+class TestUndoJournalValidation(unittest.TestCase):
+    """H1：undo_last 必须逐对校验 journal 路径，拒绝被篡改的条目。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.journal = self.root / "journal.jsonl"
+        self.dir_a = self.root / "a"
+        self.dir_b = self.root / "b"
+        self.dir_a.mkdir()
+        self.dir_b.mkdir()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _write_batch(self, batch):
+        entry = {"ts": "2026-01-01T00:00:00+08:00", "batch": batch}
+        self.journal.write_text(
+            json.dumps(entry, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+
+    def test_undo_rejects_tampered_entries_and_restores_valid_one(self):
+        # 正常同目录条目：new 存在、old 不存在 → 应照常撤销
+        good_old = self.dir_a / "orig.txt"
+        good_new = self.dir_a / "renamed.txt"
+        good_new.write_text("x", encoding="utf-8")
+
+        # 相对路径条目
+        rel_pair = ["rel_old.txt", "rel_new.txt"]
+        # 跨目录条目：若执行会把 b 目录的文件改名到 a 目录
+        cross_old = self.dir_a / "victim.txt"
+        cross_new = self.dir_b / "bait.txt"
+        cross_new.write_text("bait", encoding="utf-8")
+        cross_pair = [str(cross_old), str(cross_new)]
+        # 非法 basename（".."）
+        bad_old = str(self.dir_a) + os.sep + ".."
+        bad_new = str(self.dir_a / "evil.txt")
+        (self.dir_a / "evil.txt").write_text("e", encoding="utf-8")
+
+        self._write_batch([
+            rel_pair,
+            cross_pair,
+            [bad_old, bad_new],
+            [str(good_old), str(good_new)],
+        ])
+
+        undo = renamer.undo_last(journal_path=self.journal)
+        self.assertTrue(undo.had_batch)
+        self.assertEqual(undo.error, "")
+
+        # 正常同目录条目照常撤销
+        self.assertEqual(undo.restored, [(str(good_new), str(good_old))])
+        self.assertTrue(good_old.exists())
+        self.assertFalse(good_new.exists())
+
+        # 被篡改的 3 条全部被拒绝并报告原因
+        self.assertEqual(len(undo.failed), 3)
+        reasons = {old: reason for old, _new, reason in undo.failed}
+        self.assertIn("绝对路径", reasons[rel_pair[0]])
+        self.assertIn("同一目录", reasons[str(cross_old)])
+        self.assertIn("非法", reasons[bad_old])
+
+        # 被拒绝的项绝未执行：文件原地不动
+        self.assertTrue(cross_new.exists())
+        self.assertFalse(cross_old.exists())
+        self.assertTrue((self.dir_a / "evil.txt").exists())
+        self.assertFalse((self.root / "rel_new.txt").exists())
+
+        # 有失败项 → 批次保留在日志末尾，但成功的正常项已移除
+        entries = renamer.load_journal(self.journal)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(len(entries[0]["batch"]), 3)
+
+    def test_last_batch_drops_non_str_pair_elements(self):
+        """非 str 的 pair 元素整对丢弃，不允许 str() 变成相对路径（H1.2）。"""
+        good_old = self.dir_a / "o.txt"
+        good_new = self.dir_a / "n.txt"
+        good_new.write_text("x", encoding="utf-8")
+        self._write_batch([
+            [123, "x.txt"],                       # int 元素 → 丢弃
+            ["y.txt", None],                      # None 元素 → 丢弃
+            [str(good_old), str(good_new)],       # 正常
+        ])
+
+        undo = renamer.undo_last(journal_path=self.journal)
+        self.assertTrue(undo.had_batch)
+        # 垃圾对被静默丢弃：不执行、不计入 failed
+        self.assertEqual(len(undo.restored), 1)
+        self.assertEqual(undo.failed, [])
+        self.assertTrue(good_old.exists())
+        self.assertFalse(good_new.exists())
+        # 整批处理完成（垃圾对不再留在日志里）→ 日志清空
+        self.assertEqual(renamer.load_journal(self.journal), [])
+
+    def test_validate_undo_pair_unit(self):
+        root = str(self.dir_a)
+        # 相对路径
+        self.assertIn("绝对路径", renamer._validate_undo_pair("a.txt", "b.txt") or "")
+        self.assertIn("绝对路径", renamer._validate_undo_pair(
+            root + os.sep + "a.txt", "b.txt") or "")
+        # 跨目录
+        self.assertIn("同一目录", renamer._validate_undo_pair(
+            str(self.dir_a / "a.txt"), str(self.dir_b / "b.txt")) or "")
+        # 非法 basename
+        self.assertIn("非法", renamer._validate_undo_pair(
+            root + os.sep + "..", root + os.sep + "x.txt") or "")
+        # 合法
+        self.assertIsNone(renamer._validate_undo_pair(
+            str(self.dir_a / "a.txt"), str(self.dir_a / "b.txt")))
+
+
+class TestExecuteJournalWriteFlag(unittest.TestCase):
+    """M1.3：execute 收尾落盘失败必须可通过返回结果感知。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.journal = self.root / "journal.jsonl"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _plan_one(self):
+        src = self.root / "Ã©.txt"
+        src.write_text("x", encoding="utf-8")
+        res = renamer.scan([str(src)], False, "latin-1", "utf-8")
+        return renamer.plan(res.items)
+
+    def test_normal_execute_flag_false(self):
+        ex = renamer.execute(self._plan_one(), journal_path=self.journal)
+        self.assertEqual(len(ex.success), 1)
+        self.assertFalse(ex.journal_write_failed)
+        self.assertTrue(self.journal.exists())
+        self.assertTrue(renamer.has_undoable_batch(self.journal))
+
+    def test_final_flush_failure_sets_flag(self):
+        with mock.patch(
+            "encoding_tool.core.renamer._write_journal",
+            side_effect=OSError("磁盘被占用"),
+        ):
+            ex = renamer.execute(self._plan_one(), journal_path=self.journal)
+        # 重命名本身成功，但收尾落盘失败必须可感知
+        self.assertEqual(len(ex.success), 1)
+        self.assertTrue(ex.journal_write_failed)
+        self.assertFalse(self.journal.exists())
+        self.assertFalse(renamer.has_undoable_batch(self.journal))
+
+
+class TestJournalLockContention(unittest.TestCase):
+    """M2.1：锁超时必须拒绝执行（LockTimeout / 失败结果），而非裸跑。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.journal = self.root / "journal.jsonl"
+
+    def tearDown(self):
+        renamer._undo_probe_cache = None
+        self._tmp.cleanup()
+
+    def _prepare_undoable(self):
+        old = self.root / "orig.txt"
+        new = self.root / "renamed.txt"
+        new.write_text("x", encoding="utf-8")
+        entry = {"ts": "2026-01-01T00:00:00+08:00",
+                 "batch": [[str(old), str(new)]]}
+        self.journal.write_text(
+            json.dumps(entry, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        return old, new
+
+    def test_undo_last_lock_timeout_returns_error_result(self):
+        from encoding_tool.tests.test_fslock import _LockHolder
+
+        old, new = self._prepare_undoable()
+        with mock.patch.object(renamer, "_LOCK_TIMEOUT", 0.15):
+            with _LockHolder(self.journal):
+                undo = renamer.undo_last(journal_path=self.journal)
+        # 拿不到锁 → 不执行任何改名，返回带明确原因的失败结果
+        self.assertFalse(undo.had_batch)
+        self.assertIn("另一实例", undo.error)
+        self.assertEqual(undo.restored, [])
+        self.assertTrue(new.exists())
+        self.assertFalse(old.exists())
+        # 释放后可正常撤销
+        again = renamer.undo_last(journal_path=self.journal)
+        self.assertEqual(len(again.restored), 1)
+        self.assertEqual(again.error, "")
+        self.assertTrue(old.exists())
+
+    def test_load_journal_lock_timeout_returns_empty(self):
+        from encoding_tool.tests.test_fslock import _LockHolder
+
+        self._prepare_undoable()
+        with mock.patch.object(renamer, "_READ_LOCK_TIMEOUT", 0.15):
+            with _LockHolder(self.journal):
+                self.assertEqual(renamer.load_journal(self.journal), [])
+        # 释放后正常读取（绝不无锁裸读）
+        self.assertEqual(len(renamer.load_journal(self.journal)), 1)
+
+    def test_has_undoable_batch_lock_timeout_without_cache_is_false(self):
+        from encoding_tool.tests.test_fslock import _LockHolder
+
+        self._prepare_undoable()
+        renamer._undo_probe_cache = None
+        with mock.patch.object(renamer, "_PROBE_LOCK_TIMEOUT", 0.15):
+            with _LockHolder(self.journal):
+                self.assertFalse(renamer.has_undoable_batch(self.journal))
+        # 释放后持锁读取恢复正常
+        self.assertTrue(renamer.has_undoable_batch(self.journal))
+
+    def test_has_undoable_batch_lock_timeout_returns_cached_value(self):
+        from encoding_tool.tests.test_fslock import _LockHolder
+
+        self._prepare_undoable()
+        self.assertTrue(renamer.has_undoable_batch(self.journal))  # 填充缓存
+        with mock.patch.object(renamer, "_PROBE_LOCK_TIMEOUT", 0.15):
+            with _LockHolder(self.journal):
+                # 超时后退回缓存值，不阻塞、不无锁读取
+                self.assertTrue(renamer.has_undoable_batch(self.journal))
+
+
+class TestJournalReadLimits(unittest.TestCase):
+    """M3：journal 读取硬上限——单行/总字节截断，只保留最后 50 批。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.journal = self.root / "journal.jsonl"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_oversized_line_truncated_and_others_kept(self):
+        small = json.dumps(
+            {"ts": "t1", "batch": [["a.txt", "b.txt"]]}, ensure_ascii=False
+        )
+        # 单行超过 4 MB：即使 JSON 合法也整行截断丢弃，不撑爆内存
+        huge = json.dumps(
+            {"ts": "t2", "batch": [["a.txt", "b.txt"]], "pad": "x" * (4 * 1024 * 1024 + 100)},
+            ensure_ascii=False,
+        )
+        self.assertGreater(len(huge.encode("utf-8")), 4 * 1024 * 1024)
+        self.journal.write_text(small + "\n" + huge + "\n", encoding="utf-8")
+
+        entries = renamer.load_journal(self.journal)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["batch"], [["a.txt", "b.txt"]])
+
+    def test_journal_read_keeps_last_50_batches(self):
+        lines = [
+            json.dumps({"ts": str(i), "batch": [[f"o{i}", f"n{i}"]]})
+            for i in range(60)
+        ]
+        self.journal.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        entries = renamer.load_journal(self.journal)
+        self.assertEqual(len(entries), 50)
+        self.assertEqual(entries[0]["ts"], "10")   # 边读边丢，只留最后 50 批
+        self.assertEqual(entries[-1]["ts"], "59")
+
+    def test_journal_total_bytes_cap_truncates(self):
+        lines = [
+            json.dumps({"ts": f"ts-{i:04d}", "batch": [[f"old-{i}", f"new-{i}"]]})
+            for i in range(20)
+        ]
+        data = ("\n".join(lines) + "\n").encode("utf-8")
+        self.journal.write_bytes(data)
+        with mock.patch.object(renamer, "_JOURNAL_MAX_BYTES", len(data) // 2):
+            entries = renamer.load_journal(self.journal)
+        self.assertGreater(len(entries), 0)
+        self.assertLess(len(entries), 20)
+        # 截断只丢弃读取上限之后的内容，前面的条目完好
+        self.assertEqual(entries[0]["ts"], "ts-0000")
 
 
 if __name__ == "__main__":

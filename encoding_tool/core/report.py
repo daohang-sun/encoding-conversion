@@ -125,7 +125,7 @@ def render_markdown(report: dict) -> str:
 
 
 def export_report(path: str | os.PathLike, report: dict) -> str:
-    """按扩展名导出 .md 或 .json 报告（原子写）。"""
+    """按扩展名导出报告（原子写）：``.json`` 写 JSON，其余写 Markdown 文本。"""
     dest = os.fspath(path)
     suffix = os.path.splitext(dest)[1].lower()
     if suffix == ".json":

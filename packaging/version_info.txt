@@ -2,8 +2,8 @@
 # 故意只用 ASCII：PyInstaller 会 exec 这个文件，非 ASCII 在某些代码页下会出问题。
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(3, 0, 0, 0),
-    prodvers=(3, 0, 0, 0),
+    filevers=(4, 0, 0, 0),
+    prodvers=(4, 0, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -19,12 +19,12 @@ VSVersionInfo(
           [
             StringStruct(u'CompanyName', u'EncodingTool'),
             StringStruct(u'FileDescription', u'Encoding Conversion and Mojibake Diagnosis Tool'),
-            StringStruct(u'FileVersion', u'3.0.0.0'),
+            StringStruct(u'FileVersion', u'4.0.0.0'),
             StringStruct(u'InternalName', u'EncodingTool'),
             StringStruct(u'LegalCopyright', u''),
             StringStruct(u'OriginalFilename', u'EncodingTool.exe'),
             StringStruct(u'ProductName', u'EncodingTool'),
-            StringStruct(u'ProductVersion', u'3.0.0.0'),
+            StringStruct(u'ProductVersion', u'4.0.0.0'),
           ]
         )
       ]

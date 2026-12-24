@@ -33,6 +33,7 @@ def configure_logging(log_dir: str | Path | None = None,
     for handler in list(logger.handlers):
         base = getattr(handler, "baseFilename", None)
         if base and Path(base).resolve() == log_path:
+            handler.setLevel(level)
             return logger
         if isinstance(handler, logging.handlers.RotatingFileHandler):
             logger.removeHandler(handler)

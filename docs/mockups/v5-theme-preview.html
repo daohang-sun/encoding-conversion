@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>编码转换工具 · 主题配色预览（宣纸暖白 × 青黛墨绿）</title>
+<style>
+  :root { --radius: 10px; --radius-sm: 8px; --font: "Segoe UI", "Microsoft YaHei UI", "Noto Sans SC", "PingFang SC", sans-serif; --mono: Consolas, "JetBrains Mono", "SFMono-Regular", monospace; }
+  body[data-theme="new"] {
+    --bg: #F6F5F1; --card: #FDFCFA; --side: #F1EFE9; --subtle: #ECEAE3; --hover: #EDEBE4;
+    --border: #E4E0D6; --border-light: #EEEBE4; --border-strong: #CFCABE;
+    --text: #1B2723; --text2: #2B3631; --muted: #5A655E; --faint: #7E8881;
+    --primary: #2F6A5B; --primary-hover: #245448; --soft: #E6F0EB; --soft-fg: #245448; --soft-border: #BED8CC;
+    --ok: #2B7A5B; --ok-bg: #E9F3ED; --ok-border: #B9DCC9;
+    --warn: #9A6B1E; --warn-bg: #FAF4E6; --warn-border: #EBD9AE;
+    --danger: #A83A38; --danger-bg: #FAEBEA; --danger-border: #EAC3C1;
+    --disabled-bg: #EDEBE4; --disabled-fg: #A7AEA7;
+    --title: #1B2723; --shadow: 0 1px 2px rgba(27, 39, 35, .04), 0 12px 32px rgba(27, 39, 35, .06);
+  }
+  body[data-theme="old"] {
+    --bg: #FAFAFA; --card: #FFFFFF; --side: #FFFFFF; --subtle: #F4F4F5; --hover: #F4F4F5;
+    --border: #E4E4E7; --border-light: #F1F1F3; --border-strong: #D4D4D8;
+    --text: #18181B; --text2: #27272A; --muted: #52525B; --faint: #A1A1AA;
+    --primary: #4F46E5; --primary-hover: #4338CA; --soft: #EEF2FF; --soft-fg: #4338CA; --soft-border: #C7D2FE;
+    --ok: #15803D; --ok-bg: #DCFCE7; --ok-border: #BBF7D0;
+    --warn: #B45309; --warn-bg: #FEF3C7; --warn-border: #FDE68A;
+    --danger: #B91C1C; --danger-bg: #FEE2E2; --danger-border: #FECACA;
+    --disabled-bg: #F4F4F5; --disabled-fg: #A1A1AA;
+    --title: #18181B; --shadow: 0 1px 2px rgba(24, 24, 27, .04), 0 12px 32px rgba(24, 24, 27, .06);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: var(--font); font-size: 14px; line-height: 1.6; transition: background .35s ease, color .35s ease; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 44px 28px 64px; }
+
+  /* 顶部 */
+  .top { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 30px; }
+  .eyebrow { margin: 0 0 8px; font-size: 11px; letter-spacing: .16em; text-transform: uppercase; color: var(--faint); font-weight: 600; }
+  h1 { margin: 0; font-size: 30px; line-height: 1.25; letter-spacing: .01em; color: var(--title); font-weight: 700; }
+  .lede { margin: 10px 0 0; max-width: 640px; color: var(--muted); font-size: 13.5px; }
+  .toggle { display: inline-flex; background: var(--side); border: 1px solid var(--border); border-radius: 999px; padding: 3px; flex: none; }
+  .toggle button { appearance: none; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px; padding: 7px 16px; border-radius: 999px; cursor: pointer; transition: all .25s ease; white-space: nowrap; }
+  .toggle button.active { background: var(--primary); color: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .12); }
+
+  /* 色板 */
+  .section-title { display: flex; align-items: baseline; gap: 12px; margin: 0 0 14px; font-size: 13px; font-weight: 700; color: var(--text); letter-spacing: .02em; }
+  .section-title span { font-weight: 400; color: var(--faint); font-size: 12px; }
+  .swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 10px; margin-bottom: 34px; }
+  .sw { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+  .sw .chip { height: 52px; border-bottom: 1px solid var(--border-light); }
+  .sw .meta { padding: 9px 11px 10px; }
+  .sw .name { font-size: 12px; font-weight: 600; color: var(--text); }
+  .sw .hex { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 1px; }
+  .sw .use { font-size: 11px; color: var(--faint); margin-top: 2px; }
+
+  /* 界面样张 */
+  .demo { border: 1px solid var(--border); border-radius: 14px; overflow: hidden; background: var(--bg); box-shadow: var(--shadow); display: grid; grid-template-columns: 216px 1fr; min-height: 560px; }
+  .side { background: var(--side); border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 0 0 14px; }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 17px 16px; }
+  .logo { width: 30px; height: 30px; border-radius: 9px; background: var(--primary); color: #fff; display: grid; place-items: center; font-weight: 700; font-size: 15px; flex: none; }
+  .brand-name { font-size: 13px; font-weight: 700; color: var(--text); line-height: 1.3; }
+  .brand-sub { font-size: 10px; color: var(--faint); letter-spacing: .04em; }
+  .nav-label { padding: 8px 20px 4px; font-size: 11px; color: var(--faint); font-weight: 600; }
+  .nav { display: flex; align-items: center; gap: 8px; margin: 1px 10px; padding: 7px 10px; border-radius: var(--radius-sm); font-size: 12.5px; color: var(--text2); }
+  .nav .ic { width: 14px; height: 14px; border: 1.5px solid currentColor; border-radius: 4px; opacity: .65; flex: none; }
+  .nav.active { background: var(--soft); color: var(--soft-fg); font-weight: 600; }
+  .nav.active .ic { opacity: .9; }
+  .side-head { display: flex; align-items: center; justify-content: space-between; padding: 16px 16px 6px; }
+  .side-head .t { font-size: 11px; font-weight: 600; color: var(--faint); }
+  .side-head .l { font-size: 11px; font-weight: 500; color: var(--soft-fg); }
+  .recent { margin: 0 10px; padding: 7px 8px; border-radius: 6px; }
+  .recent:first-of-type { background: var(--hover); }
+  .recent b { display: block; font-size: 12px; font-weight: 500; color: var(--text); }
+  .recent span { display: block; font-size: 10px; color: var(--faint); margin-top: 1px; }
+  .spacer { flex: 1; }
+  .log-btn { margin: 0 10px; display: flex; align-items: center; gap: 7px; padding: 8px 9px; border-radius: var(--radius-sm); background: var(--subtle); color: var(--muted); font-size: 12px; font-weight: 600; }
+  .log-btn .dot { width: 13px; height: 12px; border: 1.5px solid currentColor; border-radius: 3px; opacity: .8; }
+
+  .main { padding: 26px 28px 22px; display: flex; flex-direction: column; gap: 14px; }
+  .page-head h2 { margin: 0; font-size: 24px; line-height: 1.3; color: var(--title); font-weight: 700; }
+  .page-head p { margin: 4px 0 0; font-size: 12.5px; color: var(--muted); }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+  .card-head { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+  .step { width: 22px; height: 22px; border-radius: 50%; background: var(--soft); color: var(--soft-fg); display: grid; place-items: center; font-size: 11px; font-weight: 700; flex: none; }
+  .card-head b { font-size: 14px; color: var(--text); }
+  .card-sub { font-size: 12px; color: var(--muted); }
+
+  .scheme-grid { display: grid; grid-template-columns: 248px 1fr; gap: 14px; margin-top: 13px; }
+  .rec { background: var(--subtle); border-radius: var(--radius-sm); padding: 12px 13px; }
+  .rec .label { font-size: 10px; color: var(--faint); letter-spacing: .04em; }
+  .rec-title { display: flex; align-items: center; gap: 8px; font-size: 17px; font-weight: 700; color: var(--text); margin-top: 3px; flex-wrap: wrap; }
+  .rec-title .arrow { color: var(--faint); font-weight: 400; }
+  .badge { display: inline-block; font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--primary); color: #fff; line-height: 1.5; }
+  .rec-sub { font-size: 11px; color: var(--muted); margin-top: 5px; }
+  .cand-title { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+  .cand-title a { color: var(--soft-fg); font-weight: 500; font-size: 11px; text-decoration: none; }
+  .cand-row { display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 10px; border-radius: 6px; font-size: 11.5px; }
+  .cand-row.active { background: var(--soft); }
+  .cand-row .nm { width: 148px; font-weight: 500; color: var(--text); flex: none; }
+  .cand-row.active .nm { color: var(--soft-fg); font-weight: 600; }
+  .cand-row .sm { flex: 1; color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .track { width: 68px; height: 4px; border-radius: 2px; background: var(--border); overflow: hidden; flex: none; }
+  .track i { display: block; height: 100%; border-radius: 2px; background: var(--primary); }
+  .cand-row .sc { width: 36px; text-align: right; font-family: var(--mono); font-size: 10.5px; color: var(--muted); flex: none; }
+
+  .toolbar { display: flex; align-items: center; justify-content: space-between; margin: 12px 0 8px; gap: 10px; flex-wrap: wrap; }
+  .seg { display: inline-flex; background: var(--subtle); border-radius: 8px; padding: 2px; gap: 2px; }
+  .seg span { font-size: 11.5px; color: var(--muted); padding: 4px 11px; border-radius: 6px; }
+  .seg .on { background: var(--card); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .06); }
+  .link { color: var(--soft-fg); font-size: 12px; font-weight: 600; text-decoration: none; }
+  table { width: 100%; border-collapse: collapse; }
+  thead th { text-align: left; font-size: 10.5px; font-weight: 600; color: var(--faint); letter-spacing: .03em; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+  tbody td { font-size: 12px; padding: 9px 8px; border-bottom: 1px solid var(--border-light); color: var(--text2); }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.mono { font-family: var(--mono); font-size: 11.5px; }
+  .ck { display: inline-block; width: 14px; height: 14px; border: 1.5px solid var(--border-strong); border-radius: 4px; vertical-align: -2px; }
+  .ck.on { background: var(--primary); border-color: var(--primary); position: relative; }
+  .ck.on::after { content: ""; position: absolute; left: 3.5px; top: 1px; width: 4px; height: 7px; border: solid #fff; border-width: 0 1.8px 1.8px 0; transform: rotate(42deg); }
+  .pill { display: inline-block; font-size: 10.5px; font-weight: 600; padding: 2px 9px; border-radius: 999px; line-height: 1.7; }
+  .pill.ok { background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok-border); }
+  .pill.warn { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn-border); }
+  .pill.bad { background: var(--danger-bg); color: var(--danger); border: 1px solid var(--danger-border); }
+
+  .table-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; padding-top: 12px; border-top: 1px solid var(--border-light); flex-wrap: wrap; }
+  .sum b { display: block; font-size: 12.5px; color: var(--text); }
+  .sum span { display: block; font-size: 11.5px; color: var(--muted); margin-top: 1px; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn { font: inherit; font-size: 12px; font-weight: 600; padding: 7px 14px; border-radius: 8px; border: 1px solid transparent; cursor: default; }
+  .btn.ghost { background: transparent; color: var(--muted); border-color: transparent; }
+  .btn.outline { background: var(--card); color: var(--text2); border-color: var(--border); }
+  .btn.primary { background: var(--primary); color: #fff; }
+  .btn.primary:hover { background: var(--primary-hover); }
+
+  .note { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 22px; }
+  .note-card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
+  .note-card h3 { margin: 0 0 6px; font-size: 12.5px; color: var(--text); font-weight: 700; }
+  .note-card p { margin: 0; font-size: 12px; color: var(--muted); }
+  .note-card code { font-family: var(--mono); font-size: 11px; color: var(--text2); background: var(--subtle); border-radius: 4px; padding: 1px 5px; }
+  .foot { margin-top: 22px; font-size: 11.5px; color: var(--faint); }
+  @media (max-width: 900px) {
+    .demo { grid-template-columns: 1fr; }
+    .side { display: none; }
+    .scheme-grid, .note { grid-template-columns: 1fr; }
+    .top { flex-direction: column; align-items: flex-start; }
+  }
+</style>
+</head>
+<body data-theme="new">
+<div class="wrap">
+  <div class="top">
+    <div>
+      <p class="eyebrow">编码转换工具 · 主题配色</p>
+      <h1>宣纸暖白 × 青黛墨绿</h1>
+      <p class="lede">旧版是冷白底 + 高饱和靛紫。新主题把底色换成带纸感的暖白，主色降饱和为青黛墨绿；成功 / 需确认 / 失败三种语义色同步降饱和，保留辨识度却不再抢眼。</p>
+    </div>
+    <div class="toggle" role="tablist" aria-label="配色切换">
+      <button id="btnOld" data-theme="old">旧版 · 靛紫冷白</button>
+      <button id="btnNew" data-theme="new" class="active">新版 · 宣纸青黛</button>
+    </div>
+  </div>
+
+  <h2 class="section-title">色板 <span>当前已落在 encoding_tool/config.py 的 Colors（v4）</span></h2>
+  <div class="swatches">
+    <div class="sw"><div class="chip" style="background:var(--bg)"></div><div class="meta"><div class="name">主背景</div><div class="hex">--bg</div><div class="use">页面底色</div></div></div>
+    <div class="sw"><div class="chip" style="background:var(--card)"></div><div class="meta"><div class="name">卡片</div><div class="hex">--card</div><div class="use">配置 / 审核卡</div></div></div>
+    <div class="sw"><div class="chip" style="background:var(--side)"></div><div class="meta"><div class="name">侧栏</div><div class="hex">--side</div><div class="use">品牌 / 导航 / 列表</div></div></div>
+    <div class="sw"><div class="chip" style="background:var(--primary)"></div><div class="meta"><div class="name">主色</div><div class="hex">--primary</div><div class="use">主按钮 / 选中 / 徽章</div></div></div>
+    <div class="sw"><div class="chip" style="background:var(--soft)"></div><div class="meta"><div class="name">主色浅底</div><div class="hex">--soft</div><div class="use">选中项 / 高亮行</div></div></div>
+    <div class="sw"><div class="chip" style="background:var(--text)"></div><div class="meta"><div class="name">主文字</div><div class="hex">--text</div><div class="use">标题 / 文件名</div></div></div>
+    <div class="sw"><div class="chip" style="background:var(--muted)"></div><div class="meta"><div class="name">次要文字</div><div class="hex">--muted</div><div class="use">说明 / 表头</div></div></div>
+    <div class="sw"><div class="chip" style="background:var(--border)"></div><div class="meta"><div class="name">边框</div><div class="hex">--border</div><div class="use">卡片 / 分隔线</div></div></div>
+    <div class="sw"><div class="chip" style="background:var(--ok)"></div><div class="meta"><div class="name">可转换</div><div class="hex">--ok</div><div class="use">状态徽章</div></div></div>
+    <div class="sw"><div class="chip" style="background:var(--warn)"></div><div class="meta"><div class="name">需确认</div><div class="hex">--warn</div><div class="use">状态徽章</div></div></div>
+    <div class="sw"><div class="chip" style="background:var(--danger)"></div><div class="meta"><div class="name">失败</div><div class="hex">--danger</div><div class="use">状态徽章</div></div></div>
+    <div class="sw"><div class="chip" style="background:var(--subtle)"></div><div class="meta"><div class="name">弱底色</div><div class="hex">--subtle</div><div class="use">分段控件 / 次级按钮</div></div></div>
+  </div>
+
+  <h2 class="section-title">界面样张 <span>用真实文案还原，可切换新旧两版对比</span></h2>
+  <div class="demo">
+    <aside class="side">
+      <div class="brand"><div class="logo">编</div><div><div class="brand-name">编码转换</div><div class="brand-sub">EncodingTool</div></div></div>
+      <div class="nav-label">工作区</div>
+      <div class="nav active"><span class="ic"></span>文件名转换</div>
+      <div class="nav"><span class="ic"></span>文本诊断</div>
+      <div class="side-head"><span class="t">最近处理</span><span class="l">查看全部 (3)</span></div>
+      <div class="recent"><b>中文文档.txt</b><span>文本诊断 · 刚刚</span></div>
+      <div class="recent"><b>日文日志.txt</b><span>文件名转换 · 3 分钟前</span></div>
+      <div class="recent"><b>项目记录.csv</b><span>文件名转换 · 昨天</span></div>
+      <div class="spacer"></div>
+      <div class="log-btn"><span class="dot"></span>运行日志</div>
+    </aside>
+    <main class="main">
+      <div class="page-head">
+        <h2>文件名转换</h2>
+        <p>按编码方案批量修正文件名；每行可点「预览」跳转文本诊断，确认后带回编码，再执行，可随时撤销。</p>
+      </div>
+
+      <section class="card">
+        <div class="card-head"><span class="step">1</span><b>编码方案</b><span class="card-sub">已根据当前路径识别出 3 个候选方案，点选任意一项即可在下方预览</span></div>
+        <div class="scheme-grid">
+          <div class="rec">
+            <div class="label">推荐方案</div>
+            <div class="rec-title">Shift_JIS <span class="arrow">→</span> GBK <span class="badge">首选</span></div>
+            <div class="rec-sub">置信度 92.0% · 预计可转换 9 / 12 项</div>
+          </div>
+          <div>
+            <div class="cand-title"><span>全部候选方案（共 3 项）</span><a href="#">自定义编码…</a></div>
+            <div class="cand-row active"><span class="nm">Shift_JIS → GBK</span><span class="sm">ﾃ・ｱ･ｹ.txt → 文本测试.txt</span><span class="track"><i style="width:92%"></i></span><span class="sc">92.0</span></div>
+            <div class="cand-row"><span class="nm">Shift_JIS → UTF-8</span><span class="sm">ﾃ・ｱ･ｹ.txt → テスト.txt</span><span class="track"><i style="width:64%;background:var(--faint)"></i></span><span class="sc">63.6</span></div>
+            <div class="cand-row"><span class="nm">GBK → Shift_JIS</span><span class="sm">中文.txt → 偼偠傔.txt</span><span class="track"><i style="width:38%;background:var(--faint)"></i></span><span class="sc">38.2</span></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head"><span class="step">2</span><b>预览、审核与执行</b><span class="card-sub">共 12 项 · 扫描于 12:48 · 耗时 0.8 秒</span></div>
+        <div class="toolbar">
+          <div class="seg"><span class="on">全部 12</span><span>可转换 9</span><span>需确认 1</span><span>失败 1</span></div>
+          <a class="link" href="#">全选可转换</a>
+        </div>
+        <table>
+          <thead><tr><th style="width:26px"></th><th>原文件名（按源编码解析）</th><th>转换后的文件名</th><th style="width:52px">预览</th><th style="width:76px">状态</th></tr></thead>
+          <tbody>
+            <tr><td><span class="ck on"></span></td><td class="mono">ﾃ・ｱ･ｹ.txt</td><td class="mono">文档测试.txt</td><td><a class="link" href="#">预览</a></td><td><span class="pill ok">可转换</span></td></tr>
+            <tr><td><span class="ck on"></span></td><td class="mono">ﾎﾞ･･ﾃ.txt</td><td class="mono">项目记录.csv</td><td><a class="link" href="#">预览</a></td><td><span class="pill ok">可转换</span></td></tr>
+            <tr><td><span class="ck"></span></td><td class="mono">sample_gbk.txt</td><td class="mono">sample_gbk.txt</td><td><a class="link" href="#">预览</a></td><td><span class="pill warn">需确认</span></td></tr>
+            <tr><td><span class="ck"></span></td><td class="mono">▲?▲?.dat</td><td class="mono">—</td><td><a class="link" href="#">预览</a></td><td><span class="pill bad">失败</span></td></tr>
+          </tbody>
+        </table>
+        <div class="table-foot">
+          <div class="sum"><b>已选择 2 项</b><span>将重命名 2 项 · 跳过冲突 1 项 · 失败 1 项可点「预览」诊断</span></div>
+          <div class="actions">
+            <button class="btn ghost">撤销上次</button>
+            <button class="btn outline">重新扫描</button>
+            <button class="btn primary">执行重命名</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="note">
+    <div class="note-card">
+      <h3>为什么更「雅」一点</h3>
+      <p>底色从冷白 <code>#FAFAFA</code> 换成纸感暖白 <code>#F6F5F1</code>，卡片用 <code>#FDFCFA</code> 与暖灰描边 <code>#E4E0D6</code> 分层，页面像纸而不像面板。主色从高饱和靛紫 <code>#4F46E5</code> 降为青黛墨绿 <code>#2F6A5B</code>，只在主按钮、选中、徽章出现，其余留白。</p>
+    </div>
+    <div class="note-card">
+      <h3>语义色不「荧光」</h3>
+      <p>可转换 <code>#2B7A5B</code> / 需确认 <code>#9A6B1E</code> / 失败 <code>#A83A38</code> 都降低了饱和度，浅底也换成了偏纸的 <code>#E9F3ED</code>、<code>#FAF4E6</code>、<code>#FAEBEA</code>；和墨绿主色同处一个色域，不会刺眼。</p>
+    </div>
+  </div>
+  <p class="foot">注：本页为静态配色样张，色值与 encoding_tool/config.py 的 Colors（v4）一致；Ardot 设计稿 01–04 尚待同步为本配色。</p>
+</div>
+
+<script>
+  const btns = [document.getElementById('btnOld'), document.getElementById('btnNew')];
+  btns.forEach(b => b.addEventListener('click', () => {
+    document.body.dataset.theme = b.dataset.theme;
+    btns.forEach(x => x.classList.toggle('active', x === b));
+  }));
+</script>
+</body>
+</html>

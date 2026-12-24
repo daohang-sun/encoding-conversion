@@ -34,6 +34,28 @@ def to_long_path(path: str | os.PathLike) -> str:
     return "\\\\?\\" + absolute
 
 
+def replace_with_retry(
+    src: str | os.PathLike,
+    dst: str | os.PathLike,
+    *,
+    retries: int = 3,
+    delays: tuple[float, ...] = (0.05, 0.1, 0.2),
+) -> None:
+    """``os.replace`` 短退避重试：Windows 上目标文件被任何读者打开时，
+    替换会报 ``PermissionError``（WinError 5）。默认重试 3 次
+    （约 50/100/200ms 退避），仍失败则抛出原异常。"""
+    tries = max(0, int(retries))
+    delay_list = tuple(delays) or (0.05, 0.1, 0.2)
+    for attempt in range(tries + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError:
+            if attempt >= tries:
+                raise
+            time.sleep(delay_list[min(attempt, len(delay_list) - 1)])
+
+
 def read_head(path: str | os.PathLike, limit: int = DEFAULT_READ_LIMIT) -> bytes:
     """只读取文件头部 limit 字节，避免大文件卡死。"""
     with open(to_long_path(path), "rb") as fh:
@@ -156,10 +178,11 @@ def atomic_write_bytes(dest_path: str | os.PathLike, data: bytes, *,
         _log.info("已备份 %s -> %s", dest, backup_path)
 
     parent = os.path.dirname(os.path.abspath(dest)) or "."
-    if not os.path.isdir(parent):
+    parent_long = to_long_path(parent)
+    if not os.path.isdir(parent_long):
         raise FileNotFoundError(f"目标目录不存在: {parent}")
     fd, tmp_path = tempfile.mkstemp(
-        prefix=".encoding_tool_", suffix=".tmp", dir=parent
+        prefix=".encoding_tool_", suffix=".tmp", dir=parent_long
     )
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -169,7 +192,7 @@ def atomic_write_bytes(dest_path: str | os.PathLike, data: bytes, *,
         os.replace(to_long_path(tmp_path), dest_long)
     except Exception:
         try:
-            os.unlink(tmp_path)
+            os.unlink(to_long_path(tmp_path))
         except OSError:
             pass
         raise

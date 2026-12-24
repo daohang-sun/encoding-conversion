@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 from pathlib import Path
 from tkinter import filedialog, ttk
 
@@ -21,11 +22,15 @@ from ..core import encodings, probe, report, textio
 from . import dialogs
 from .widgets import (
     Card,
+    CheckBox,
     FlatButton,
+    Pill,
+    RoundedBox,
     ScrollFrame,
     StyledMenu,
     divider,
     draw_icon,
+    draw_round_rect,
     make_pill,
 )
 
@@ -41,7 +46,7 @@ _FULL_READ_HARD_LIMIT = 512 * 1024 * 1024
 
 _WELCOME_TEXT = (
     "尚未打开文件\n\n"
-    "点击右上角「打开文件」，或把文本文件直接拖进窗口。\n"
+    "把单个文本文件拖进窗口、点击左侧「最近处理」，或点下方「打开文本文件…」。\n"
     "探测完成后：\n"
     "  · 左侧按置信度从高到低列出候选编码，点选任意一项即可即时刷新右侧预览\n"
     "  · 可疑字符会在预览中高亮，并在上方给出提示条\n"
@@ -59,6 +64,54 @@ def _elide_middle(text: str, limit: int = 34) -> str:
 
 def _fmt_pct(value: float) -> str:
     return f"{max(0.0, min(100.0, value)):.1f}%"
+
+
+def _fit_canvas_text(font, text: str, max_w: float) -> str:
+    """按像素宽度截断文字并补省略号（用于自绘候选行的方案名）。"""
+    try:
+        if font.measure(text) <= max_w:
+            return text
+    except Exception:
+        return text
+    ell = "…"
+    if max_w <= font.measure(ell):
+        return ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.measure(text[:mid] + ell) <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + ell
+
+
+class _BadgeRef:
+    """候选行「推荐」徽标的只读引用（徽标真正画在行 Canvas 上）。"""
+
+    def __init__(self, text: str = "推荐"):
+        self._text = text
+
+    def cget(self, key: str):
+        if key == "text":
+            return self._text
+        raise tk.TclError(f"unknown option {key!r}")
+
+
+class _CandRowCanvas(tk.Canvas):
+    """候选行画布：cget("bg") 对外返回当前底色（选中/常规），视觉为圆角填充。"""
+
+    def __init__(self, parent, **kw):
+        super().__init__(parent, **kw)
+        self._state_bg = str(kw.get("bg", Colors.BG_CARD))
+
+    def set_state_bg(self, color: str) -> None:
+        self._state_bg = color
+
+    def cget(self, key):
+        if key in ("bg", "background"):
+            return self._state_bg
+        return super().cget(key)
 
 
 class PreviewPage:
@@ -81,6 +134,8 @@ class PreviewPage:
         self.result_by_codec: dict[str, probe.ProbeResult] = {}
         self.selected_codec: str | None = None
         self.return_context: dict | None = None
+        # 当前文件是否已完成「另存为」或「带回编码」交付（右侧任务进展最后一步）
+        self.delivered = False
         self.probe_elapsed_ms: int | None = None
         self._prefer_codec: str | None = None
 
@@ -101,13 +156,16 @@ class PreviewPage:
         self._poll_id = None
         self._closed = False
         self._narrow: bool | None = None
+        # 左栏宽度（逻辑像素）：全宽 340；窄窗口缩到 236，仍能完整显示候选行与推荐卡
+        self._full_left_width = 340
+        self._compact_left_width = 236
         # 重复打开诊断页时先取消旧任务，旧任务退出后再启动新探测
         self._pending_probe: tuple | None = None
         self._pending_probe_after: str | None = None
 
         # 变量
         self.file_name_var = tk.StringVar(value="尚未打开文件")
-        self.file_meta_var = tk.StringVar(value="拖入文本文件或点击右上角「打开文件」")
+        self.file_meta_var = tk.StringVar(value="打开文本文件后显示大小与耗时")
         self.rec_codec_var = tk.StringVar(value="—")
         self.rec_sub_var = tk.StringVar(value="打开文件后显示推荐编码")
         self.cand_title_var = tk.StringVar(value="全部候选")
@@ -120,6 +178,11 @@ class PreviewPage:
         self.result_filter_var = tk.StringVar(value="显示全部")
         self.editable_var = tk.BooleanVar(value=False)
 
+        # 候选行在 Canvas 上自绘（圆角、进度条），先量几个字体宽度
+        self._font_cand_name = tkfont.Font(font=self.theme.fonts["small_bold"])
+        self._font_cand_tiny = tkfont.Font(font=self.theme.fonts["tiny"])
+        self._font_cand_small = tkfont.Font(font=self.theme.fonts["small"])
+
         self._build_ui()
         self._build_more_menu()
         self._show_welcome()
@@ -128,8 +191,8 @@ class PreviewPage:
     def _build_ui(self) -> None:
         self._build_header()
         workspace = tk.Frame(self.frame, bg=Colors.BG_MAIN)
-        workspace.pack(fill=tk.BOTH, expand=True, padx=self.theme.px(24),
-                       pady=(0, self.theme.px(16)))
+        workspace.pack(fill=tk.BOTH, expand=True, padx=self.theme.px(28),
+                       pady=(0, self.theme.px(14)))
         self.workspace = workspace
         workspace.bind("<Configure>", self._on_workspace_configure)
         self._build_left_column(workspace)
@@ -137,18 +200,24 @@ class PreviewPage:
         self._apply_narrow_layout(False)
 
     def _apply_narrow_layout(self, narrow: bool) -> None:
+        """窄模式下把左栏缩窄到 ``_compact_left_width``，仍然保持左右并排。
+
+        早先的窄模式是"上下堆叠"，但堆叠后左栏固定内容（约 235 逻辑像素）加上
+        右栏工具栏（约 90）就超过窗口可用高度，预览区被挤成 24px 并溢出屏幕。
+        宽度不够时缩窄左栏比堆叠更省高度，候选列表本身可滚动，牺牲宽度代价最小。
+        """
         left, right = self.left_holder, self.right_column
         left.pack_forget()
         right.pack_forget()
         px = self.theme.px
         if narrow:
-            left.configure(height=px(240))
-            left.pack(side=tk.TOP, fill=tk.X)
+            left.configure(width=px(self._compact_left_width))
+            left.pack(side=tk.LEFT, fill=tk.Y)
             left.pack_propagate(False)
-            right.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(px(10), 0))
+            right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(px(12), 0))
         else:
-            left.pack_propagate(True)
-            left.configure(height=0)
+            left.pack_propagate(False)
+            left.configure(width=px(self._full_left_width))
             left.pack(side=tk.LEFT, fill=tk.Y)
             right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(px(16), 0))
         self._narrow = narrow
@@ -156,12 +225,28 @@ class PreviewPage:
     def _on_workspace_configure(self, event) -> None:
         if event.widget is not self.workspace:
             return
-        narrow = max(1, event.width) < self.theme.px(680)
+        # 触发阈值：左栏全宽 + 右栏最小可读宽度（约 360 逻辑像素）。
+        # 原阈值 680 在 200% 缩放下等于 1360 物理像素，窗口稍一缩小就触发堆叠，
+        # 而堆叠比并排更耗高度，反而把预览区挤出屏幕。
+        need = self.theme.px(self._full_left_width + 360)
+        narrow = max(1, event.width) < need
         if narrow != self._narrow:
             self._apply_narrow_layout(narrow)
 
+    def _on_rec_sub_configure(self, event) -> None:
+        if event.widget is not self.rec_sub:
+            return
+        wrap = max(self.theme.px(120), event.width - self.theme.px(4))
+        if abs(wrap - getattr(self, "_rec_sub_wrap", 0)) < self.theme.px(8):
+            return
+        self._rec_sub_wrap = wrap
+        try:
+            self.rec_sub.configure(wraplength=wrap)
+        except Exception:
+            pass
+
     def _on_header_configure(self, event) -> None:
-        wrap = max(self.theme.px(220), event.width - self.theme.px(180))
+        wrap = max(self.theme.px(220), event.width - self.theme.px(60))
         if abs(wrap - getattr(self, "_header_wrap", 0)) < self.theme.px(12):
             return
         self._header_wrap = wrap
@@ -172,47 +257,56 @@ class PreviewPage:
 
     def _build_header(self) -> None:
         theme = self.theme
+        px = theme.px
         header = tk.Frame(self.frame, bg=Colors.BG_MAIN)
-        header.pack(fill=tk.X, padx=theme.px(24), pady=(theme.px(18), theme.px(14)))
+        header.pack(fill=tk.X, padx=px(28), pady=(px(12), px(12)))
         left = tk.Frame(header, bg=Colors.BG_MAIN)
         left.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        eyebrow = tk.Frame(left, bg=Colors.BG_MAIN)
+        eyebrow.pack(anchor=tk.W)
+        tk.Frame(eyebrow, bg=Colors.GOLD, width=px(16), height=px(3), bd=0,
+                 highlightthickness=0).pack(side=tk.LEFT, padx=(0, px(8)))
+        tk.Label(
+            eyebrow, text="工作区 02 · 文本诊断", font=theme.fonts["eyebrow"],
+            fg=Colors.GOLD, bg=Colors.BG_MAIN, anchor=tk.W,
+        ).pack(side=tk.LEFT)
         tk.Label(
             left, text="文本诊断与预览", font=theme.fonts["hero"],
             fg=Colors.TEXT_STRONG, bg=Colors.BG_MAIN, anchor=tk.W,
-        ).pack(anchor=tk.W)
+        ).pack(anchor=tk.W, pady=(px(4), 0))
         self.subtitle_label = tk.Label(
             left,
-            text="识别文件真实编码；点选候选编码即时更新预览，确认后可另存，或带回文件名转换继续执行。",
+            text="识别文件的真实编码：点选候选即可即时预览，确认后可另存，或把编码带回文件名转换。",
             font=theme.fonts["subtitle"], fg=Colors.TEXT_SECONDARY, bg=Colors.BG_MAIN,
             anchor=tk.W, justify=tk.LEFT,
         )
-        self.subtitle_label.pack(anchor=tk.W, pady=(theme.px(3), 0))
-        self.btn_open = FlatButton(
-            header, theme, "打开文件", self.open_file, variant="secondary", padx=12, pady=6)
-        self.btn_open.pack(side=tk.RIGHT, padx=(theme.px(12), 0))
-        self.header_right = self.btn_open
+        self.subtitle_label.pack(anchor=tk.W, pady=(px(4), 0))
         header.bind("<Configure>", self._on_header_configure)
 
     def _build_left_column(self, parent) -> None:
         theme = self.theme
-        holder = tk.Frame(parent, bg=Colors.BG_MAIN, width=theme.px(340))
+        px = theme.px
+        holder = tk.Frame(parent, bg=Colors.BG_MAIN,
+                          width=px(self._full_left_width))
         holder.pack(side=tk.LEFT, fill=tk.Y)
         holder.pack_propagate(False)
         self.left_holder = holder
-        card = Card(holder, theme)
+        card = Card(holder, theme, radius=16, auto_height=False)
         card.pack(fill=tk.BOTH, expand=True)
         body = card.body
 
         # 文件信息
         file_row = tk.Frame(body, bg=Colors.BG_CARD)
-        file_row.pack(fill=tk.X, padx=theme.px(14), pady=(theme.px(14), theme.px(10)))
-        icon_canvas = tk.Canvas(file_row, width=theme.px(36), height=theme.px(36),
-                                bg=Colors.PRIMARY_SOFT, highlightthickness=0, bd=0)
+        file_row.pack(fill=tk.X, padx=px(18), pady=(px(16), px(12)))
+        icon_canvas = tk.Canvas(file_row, width=px(44), height=px(44),
+                                bg=Colors.BG_CARD, highlightthickness=0, bd=0)
         icon_canvas.pack(side=tk.LEFT)
-        draw_icon(icon_canvas, "doc", Colors.PRIMARY_SOFT_FG, theme.px(18),
-                  cx=theme.px(18), cy=theme.px(18))
+        draw_round_rect(icon_canvas, 0, 0, px(44), px(44), px(13),
+                        fill=Colors.PRIMARY_SOFT)
+        draw_icon(icon_canvas, "doc", Colors.PRIMARY_SOFT_FG, px(21),
+                  cx=px(22), cy=px(22))
         file_text = tk.Frame(file_row, bg=Colors.BG_CARD)
-        file_text.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(theme.px(10), 0))
+        file_text.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(px(12), 0))
         tk.Label(
             file_text, textvariable=self.file_name_var, font=theme.fonts["body_bold"],
             fg=Colors.TEXT_PRIMARY, bg=Colors.BG_CARD, anchor=tk.W, justify=tk.LEFT,
@@ -220,43 +314,46 @@ class PreviewPage:
         tk.Label(
             file_text, textvariable=self.file_meta_var, font=theme.fonts["small"],
             fg=Colors.TEXT_MUTED, bg=Colors.BG_CARD, anchor=tk.W, justify=tk.LEFT,
-        ).pack(anchor=tk.W, pady=(theme.px(2), 0))
+        ).pack(anchor=tk.W, pady=(px(2), 0))
 
-        divider(body)
-
-        # 推荐编码卡
+        # 推荐编码卡（圆角面板；底色随推荐 / 需人工判别 / 空态切换）
         rec_holder = tk.Frame(body, bg=Colors.BG_CARD)
-        rec_holder.pack(fill=tk.X, padx=theme.px(14), pady=(theme.px(12), theme.px(10)))
-        self.rec_card = tk.Frame(rec_holder, bg=Colors.BG_SUBTLE)
+        rec_holder.pack(fill=tk.X, padx=px(16), pady=(px(12), px(10)))
+        self.rec_card = RoundedBox(
+            rec_holder, theme, bg=Colors.BG_SUBTLE, border=Colors.BG_SUBTLE,
+            radius=13, shadow=False, auto_height=True,
+        )
         self.rec_card.pack(fill=tk.X)
-        self.rec_inner = tk.Frame(self.rec_card, bg=Colors.BG_SUBTLE)
-        self.rec_inner.pack(fill=tk.X, padx=theme.px(12), pady=theme.px(10))
+        self.rec_inner = tk.Frame(self.rec_card.body, bg=Colors.BG_SUBTLE)
+        self.rec_inner.pack(fill=tk.X, padx=px(14), pady=px(12))
         self.rec_label = tk.Label(
-            self.rec_inner, text="推荐编码", font=theme.fonts["tiny"],
+            self.rec_inner, text="推荐编码", font=theme.fonts["eyebrow"],
             fg=Colors.TEXT_MUTED, bg=Colors.BG_SUBTLE, anchor=tk.W,
         )
         self.rec_label.pack(anchor=tk.W)
         self.rec_row = tk.Frame(self.rec_inner, bg=Colors.BG_SUBTLE)
-        self.rec_row.pack(fill=tk.X, pady=(theme.px(2), theme.px(2)))
+        self.rec_row.pack(fill=tk.X, pady=(px(5), px(4)))
         self.rec_value = tk.Label(
             self.rec_row, textvariable=self.rec_codec_var, font=theme.fonts["title"],
             fg=Colors.TEXT_PRIMARY, bg=Colors.BG_SUBTLE, anchor=tk.W,
         )
         self.rec_value.pack(side=tk.LEFT)
-        self.rec_badge = tk.Label(
-            self.rec_row, text="首选", font=theme.fonts["small_bold"],
-            fg="#FFFFFF", bg=Colors.PRIMARY, padx=theme.px(7), pady=theme.px(2),
+        self.rec_badge = Pill(
+            self.rec_row, theme, "首选", bg=Colors.GOLD_BRIGHT, fg=Colors.BG_HEADER,
+            font_key="tiny", padx=8, pady=3,
         )
         self.rec_sub = tk.Label(
             self.rec_inner, textvariable=self.rec_sub_var, font=theme.fonts["small"],
             fg=Colors.TEXT_MUTED, bg=Colors.BG_SUBTLE, anchor=tk.W, justify=tk.LEFT,
-            wraplength=theme.px(280),
+            wraplength=px(280),
         )
-        self.rec_sub.pack(anchor=tk.W, pady=(theme.px(2), 0))
+        self.rec_sub.pack(anchor=tk.W, pady=(px(2), 0))
+        # 窄栏下换行宽度要跟着收，否则文字会溢出卡片
+        self.rec_sub.bind("<Configure>", self._on_rec_sub_configure)
 
         # 候选标题 + 过滤器
         cand_head = tk.Frame(body, bg=Colors.BG_CARD)
-        cand_head.pack(fill=tk.X, padx=theme.px(14), pady=(theme.px(2), theme.px(4)))
+        cand_head.pack(fill=tk.X, padx=px(18), pady=(px(2), px(6)))
         tk.Label(
             cand_head, textvariable=self.cand_title_var, font=theme.fonts["small_bold"],
             fg=Colors.TEXT_MUTED, bg=Colors.BG_CARD,
@@ -271,20 +368,22 @@ class PreviewPage:
             "<<ComboboxSelected>>", lambda _e: self._rebuild_candidates(preserve=True))
 
         self.cand_scroll = ScrollFrame(body, theme)
-        self.cand_scroll.pack(fill=tk.BOTH, expand=True, padx=theme.px(6),
-                              pady=(0, theme.px(8)))
+        self.cand_scroll.pack(fill=tk.BOTH, expand=True, padx=px(8),
+                              pady=(0, px(10)))
 
     def _build_right_column(self, parent) -> None:
         theme = self.theme
+        px = theme.px
         right = tk.Frame(parent, bg=Colors.BG_MAIN)
         right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(theme.px(16), 0))
         self.right_column = right
 
         # 可疑字符提示条（默认隐藏，有异常时插在工具栏上方）
-        self.susp_card = Card(right, theme, bg=Colors.WARNING_BG, border=Colors.WARNING_BORDER)
+        self.susp_card = Card(right, theme, bg=Colors.WARNING_BG,
+                              border=Colors.WARNING_BORDER, radius=13)
         susp_body = self.susp_card.body
         susp_row = tk.Frame(susp_body, bg=Colors.WARNING_BG)
-        susp_row.pack(fill=tk.X, padx=theme.px(14), pady=theme.px(10))
+        susp_row.pack(fill=tk.X, padx=theme.px(16), pady=theme.px(10))
         susp_text = tk.Frame(susp_row, bg=Colors.WARNING_BG)
         susp_text.pack(side=tk.LEFT, fill=tk.X, expand=True)
         tk.Label(
@@ -302,11 +401,11 @@ class PreviewPage:
         self.btn_locate.pack(side=tk.RIGHT, padx=(theme.px(10), 0))
 
         # 预览工具栏：信息行 + 操作行，窄窗口下按钮不会被挤出视野
-        self.toolbar_card = Card(right, theme)
-        self.toolbar_card.pack(fill=tk.X, pady=(0, theme.px(12)))
+        self.toolbar_card = Card(right, theme, radius=14)
+        self.toolbar_card.pack(fill=tk.X, pady=(0, px(12)))
         tb = self.toolbar_card.body
         tb_outer = tk.Frame(tb, bg=Colors.BG_CARD)
-        tb_outer.pack(fill=tk.X, padx=theme.px(14), pady=theme.px(10))
+        tb_outer.pack(fill=tk.X, padx=px(16), pady=px(10))
         info_row = tk.Frame(tb_outer, bg=Colors.BG_CARD)
         info_row.pack(fill=tk.X)
         tk.Label(
@@ -315,73 +414,79 @@ class PreviewPage:
         ).pack(side=tk.LEFT)
         make_pill(
             info_row, theme, textvariable=self.codec_pill_var,
-            bg=Colors.PRIMARY_SOFT, fg=Colors.PRIMARY_SOFT_FG, padx=10, pady=4,
-        ).pack(side=tk.LEFT, padx=(theme.px(8), theme.px(10)))
+            bg=Colors.PRIMARY, fg="#FFFFFF", padx=10, pady=4,
+        ).pack(side=tk.LEFT, padx=(px(8), px(10)))
         tk.Label(
             info_row, textvariable=self.toolbar_hint_var, font=theme.fonts["small"],
             fg=Colors.TEXT_MUTED, bg=Colors.BG_CARD, anchor=tk.W,
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, theme.px(8)))
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, px(8)))
 
         actions_row = tk.Frame(tb_outer, bg=Colors.BG_CARD)
-        actions_row.pack(fill=tk.X, pady=(theme.px(8), 0))
+        actions_row.pack(fill=tk.X, pady=(px(10), 0))
         actions = tk.Frame(actions_row, bg=Colors.BG_CARD)
         actions.pack(side=tk.LEFT)
         self.btn_copy = FlatButton(
-            actions, theme, "复制全文", self.copy_text, variant="ghost", padx=8, pady=5)
-        self.btn_copy.pack(side=tk.LEFT, padx=(0, theme.px(4)))
+            actions, theme, "复制全文", self.copy_text, variant="ghost", padx=10, pady=5)
+        self.btn_copy.pack(side=tk.LEFT, padx=(0, px(4)))
         self.btn_context = FlatButton(
             actions, theme, "应用到文件名转换", self.apply_to_rename,
-            variant="secondary", padx=10, pady=5)
-        self.btn_context.pack(side=tk.LEFT, padx=(0, theme.px(8)))
+            variant="secondary", padx=12, pady=5)
+        self.btn_context.pack(side=tk.LEFT, padx=(0, px(8)))
         self.btn_save = FlatButton(
-            actions, theme, "另存为…", self.save_as, variant="primary", padx=14, pady=6)
-        self.btn_save.pack(side=tk.LEFT, padx=(0, theme.px(8)))
+            actions, theme, "另存为…", self.save_as, variant="primary", padx=16, pady=6)
+        self.btn_save.pack(side=tk.LEFT, padx=(0, px(8)))
         self.btn_more = FlatButton(
-            actions, theme, "更多 ▾", self._show_more_menu, variant="ghost", padx=8, pady=5)
+            actions, theme, "更多 ▾", self._show_more_menu, variant="ghost", padx=10, pady=5)
         self.btn_more.pack(side=tk.LEFT)
 
         # 内容预览卡
-        preview_card = Card(right, theme)
+        preview_card = Card(right, theme, radius=16, auto_height=False)
         preview_card.pack(fill=tk.BOTH, expand=True)
         pbody = preview_card.body
 
         phead = tk.Frame(pbody, bg=Colors.BG_CARD)
-        phead.pack(fill=tk.X, padx=theme.px(14), pady=(theme.px(10), theme.px(8)))
+        phead.pack(fill=tk.X, padx=px(18), pady=(px(14), px(8)))
         tk.Label(
-            phead, text=f"内容预览 · 前 {config.PROBE_TEXT_LIMIT:,} 个字符",
-            font=theme.fonts["small"], fg=Colors.TEXT_MUTED, bg=Colors.BG_CARD,
+            phead, text="内容预览", font=theme.fonts["small_bold"],
+            fg=Colors.TEXT_PRIMARY, bg=Colors.BG_CARD,
         ).pack(side=tk.LEFT)
-        self.editable_cb = tk.Checkbutton(
-            phead, text="可编辑", variable=self.editable_var, command=self._toggle_editable,
-            font=theme.fonts["small"], bg=Colors.BG_CARD, activebackground=Colors.BG_CARD,
-            fg=Colors.TEXT_SECONDARY, selectcolor=Colors.BG_CARD,
-            highlightthickness=0, bd=0, cursor="hand2",
+        tk.Label(
+            phead, text="仅读取前 20 万字符", font=theme.fonts["small"],
+            fg=Colors.TEXT_FAINT, bg=Colors.BG_CARD,
+        ).pack(side=tk.LEFT, padx=(px(8), 0))
+        self.editable_cb = CheckBox(
+            phead, theme, text="可编辑", variable=self.editable_var,
+            command=self._toggle_editable, bg=Colors.BG_CARD, font_key="small",
         )
         self.editable_cb.pack(side=tk.RIGHT)
         tk.Label(
             phead, textvariable=self.preview_meta_var, font=theme.fonts["small"],
             fg=Colors.TEXT_MUTED, bg=Colors.BG_CARD,
-        ).pack(side=tk.RIGHT, padx=(0, theme.px(10)))
-
-        divider(pbody)
+        ).pack(side=tk.RIGHT, padx=(0, px(10)))
 
         tk.Label(
             pbody, textvariable=self.preview_hint_var, font=theme.fonts["small"],
             fg=Colors.TEXT_MUTED, bg=Colors.BG_CARD, anchor=tk.W,
-        ).pack(side=tk.BOTTOM, fill=tk.X, padx=theme.px(14), pady=(0, theme.px(8)))
+        ).pack(side=tk.BOTTOM, fill=tk.X, padx=px(18), pady=(0, px(10)))
 
-        pframe = tk.Frame(pbody, bg=Colors.BG_CARD)
-        pframe.pack(fill=tk.BOTH, expand=True, padx=theme.px(8), pady=(theme.px(6), theme.px(2)))
+        pframe_box = RoundedBox(
+            pbody, theme, bg=Colors.FIELD_BG, border=Colors.BORDER_LIGHT,
+            radius=12, shadow=False, auto_height=False,
+        )
+        pframe_box.pack(fill=tk.BOTH, expand=True, padx=px(12), pady=(0, px(8)))
+        pframe = tk.Frame(pframe_box.body, bg=Colors.FIELD_BG)
+        pframe.pack(fill=tk.BOTH, expand=True, padx=px(4), pady=px(4))
         self.gutter = tk.Text(
-            pframe, width=5, font=theme.fonts["mono_small"], bg="#F9F9FB",
+            pframe, width=5, height=1, font=theme.fonts["mono_small"], bg=Colors.FIELD_BG,
             fg=Colors.TEXT_FAINT, relief="flat", borderwidth=0,
-            highlightthickness=0, padx=theme.px(3), pady=theme.px(4),
+            highlightthickness=0, padx=px(4), pady=px(5),
             state=tk.DISABLED, takefocus=0, cursor="arrow",
         )
         self.preview_text = tk.Text(
-            pframe, wrap=tk.NONE, font=theme.fonts["mono"], bg=Colors.BG_CARD,
+            pframe, wrap=tk.NONE, width=1, height=1, font=theme.fonts["mono"],
+            bg=Colors.FIELD_BG,
             fg=Colors.TEXT_PRIMARY, relief="flat", borderwidth=0,
-            highlightthickness=0, padx=theme.px(8), pady=theme.px(4),
+            highlightthickness=0, padx=px(8), pady=px(5), spacing1=px(1),
             state=tk.DISABLED,
         )
         self.preview_vsb = ttk.Scrollbar(
@@ -399,6 +504,33 @@ class PreviewPage:
         self.preview_hsb.grid(row=1, column=1, sticky="ew")
         pframe.grid_rowconfigure(0, weight=1)
         pframe.grid_columnconfigure(1, weight=1)
+
+        # 空态打开入口（页面头不再放「打开文件」按钮，欢迎态保留一个明确的按钮）
+        self.welcome_panel = tk.Frame(pframe, bg=Colors.FIELD_BG)
+        w_inner = tk.Frame(self.welcome_panel, bg=Colors.FIELD_BG)
+        w_inner.pack(padx=theme.px(24), pady=theme.px(20))
+        badge = tk.Canvas(w_inner, width=px(56), height=px(56), bg=Colors.FIELD_BG,
+                          highlightthickness=0, bd=0)
+        badge.pack(pady=(0, px(12)))
+        badge.create_oval(px(2), px(2), px(54), px(54), fill=Colors.BG_CARD,
+                          outline=Colors.BORDER_LIGHT)
+        draw_icon(badge, "doc", Colors.PRIMARY, px(26), cx=px(28), cy=px(28))
+        tk.Label(
+            w_inner, text="尚未打开文件", font=theme.fonts["title"],
+            fg=Colors.TEXT_STRONG, bg=Colors.FIELD_BG,
+        ).pack(pady=(0, theme.px(6)))
+        tk.Label(
+            w_inner,
+            text="把单个文本文件拖进窗口、点击左侧「最近处理」，或点击下方按钮选择文件。\n"
+                 "探测完成后，左侧会按置信度列出候选编码，点选即可切换右侧预览。",
+            font=theme.fonts["small"], fg=Colors.TEXT_MUTED, bg=Colors.FIELD_BG,
+            justify=tk.CENTER,
+        ).pack(pady=(0, theme.px(16)))
+        self.btn_open = FlatButton(
+            w_inner, theme, "打开文本文件…", self.open_file, variant="primary",
+            padx=18, pady=8,
+        )
+        self.btn_open.pack()
 
         for kind, color in (
             ("replacement", Colors.ANOMALY_REPLACEMENT),
@@ -443,7 +575,6 @@ class PreviewPage:
         has_codec = self.selected_codec is not None
         has_file = bool(self.current_path)
         has_results = bool(self.results)
-        self.btn_open.set_enabled(idle)
         self.btn_copy.set_enabled(idle and has_codec)
         self.btn_save.set_enabled(idle and has_codec)
         self.btn_context.set_enabled(idle and has_codec)
@@ -492,9 +623,15 @@ class PreviewPage:
             pass
 
     # ── 推荐编码与上下文 ────────────────────────────────────────
-    def _style_rec(self, *, bg: str, accent: str, sub: str, value_fg: str) -> None:
-        for widget in (self.rec_card, self.rec_inner, self.rec_row, self.rec_label,
-                       self.rec_value, self.rec_sub):
+    def _style_rec(self, *, bg: str, accent: str, sub: str, value_fg: str,
+                   border: str | None = None) -> None:
+        try:
+            self.rec_card.set_bg(bg)
+            self.rec_card.set_border(border or bg)
+        except Exception:
+            pass
+        for widget in (self.rec_inner, self.rec_row, self.rec_label, self.rec_value,
+                       self.rec_sub):
             try:
                 widget.configure(bg=bg)
             except Exception:
@@ -523,19 +660,21 @@ class PreviewPage:
                 f"前两名评分接近（{gap:.1f} 分差），请对照右侧预览人工判别"
             )
             self._style_rec(bg=Colors.WARNING_BG, accent=Colors.WARNING,
-                            sub=Colors.WARNING, value_fg=Colors.WARNING)
+                            sub=Colors.WARNING, value_fg=Colors.WARNING,
+                            border=Colors.WARNING_BORDER)
             return
         self.rec_badge.configure(text="首选")
         self.rec_badge.pack(side=tk.LEFT, padx=(self.theme.px(8), 0))
-        self.rec_badge.configure(bg=Colors.PRIMARY, fg=Colors.FG_HEADER)
+        self.rec_badge.configure(bg=Colors.GOLD_BRIGHT, fg=Colors.BG_HEADER)
         if len(self.results) > 1:
             gap = top.score - self.results[1].score
             gap_text = "与第二名差距明显" if gap >= 10 else f"领先第二名 {gap:.1f} 分"
         else:
             gap_text = "唯一候选"
         self.rec_sub_var.set(f"置信度 {top.plausibility * 100:.1f}% · {gap_text}")
-        self._style_rec(bg=Colors.PRIMARY_SOFT, accent=Colors.PRIMARY_SOFT_FG,
-                        sub=Colors.PRIMARY_SOFT_FG, value_fg=Colors.PRIMARY_SOFT_FG)
+        self._style_rec(bg=Colors.PRIMARY_SOFT, accent=Colors.PRIMARY,
+                        sub=Colors.PRIMARY_SOFT_FG, value_fg=Colors.PRIMARY_HOVER,
+                        border=Colors.PRIMARY_SOFT_BORDER)
 
     def _sync_context_buttons(self) -> None:
         if self.return_context:
@@ -559,7 +698,8 @@ class PreviewPage:
                     f"与源编码（{encodings.display_name(origin)}）一致，可直接「带回编码并返回」")
             elif self.selected_codec and origin:
                 self.toolbar_hint_var.set(
-                    f"与源编码（{encodings.display_name(origin)}）不同：带回将写回源编码")
+                    f"与源编码（{encodings.display_name(origin)}）不同："
+                    f"点「带回编码并返回」仅将该文件的源编码设为 {encodings.display_name(self.selected_codec)}")
             else:
                 self.toolbar_hint_var.set("点选左侧候选编码即可即时切换预览")
             return
@@ -629,7 +769,7 @@ class PreviewPage:
         self.editable_var.set(False)
 
         self.file_name_var.set("尚未打开文件")
-        self.file_meta_var.set("拖入文本文件或点击右上角「打开文件」")
+        self.file_meta_var.set("打开文本文件后显示大小与耗时")
         self.rec_codec_var.set("—")
         self.rec_sub_var.set("打开文件后显示推荐编码")
         self.rec_badge.pack_forget()
@@ -641,7 +781,12 @@ class PreviewPage:
         self.preview_hint_var.set("")
         self._hide_suspicious()
         self._show_candidates_placeholder("打开文件后，这里会按置信度从高到低列出候选编码")
-        self._show_message_in_preview(_WELCOME_TEXT, "welcome")
+        self._show_message_in_preview("", "welcome")
+        try:
+            self.welcome_panel.place(relx=0.5, rely=0.52, anchor=tk.CENTER)
+            self.welcome_panel.lift()
+        except Exception:
+            pass
         self._sync_context_buttons()
         self._update_action_states()
 
@@ -701,6 +846,12 @@ class PreviewPage:
 
     def _start_probe_now(self, path: str, prefer_codec: str | None = None,
                          origin: str | None = None, origin_codec: str | None = None) -> None:
+        # 打开新文件或重新探测：清掉上一轮「另存或带回编码」完成标记
+        self.delivered = False
+        try:
+            self.main.refresh_context_rail()
+        except Exception:
+            pass
         # 上下文的确定：显式从文件名转换进入 → 建立往返；否则清除往返
         if origin == "rename":
             self.return_context = {"path": path, "codec": origin_codec or prefer_codec or ""}
@@ -734,6 +885,10 @@ class PreviewPage:
         self.preview_meta_var.set("")
         self.preview_hint_var.set("")
         self._hide_suspicious()
+        try:
+            self.welcome_panel.place_forget()
+        except Exception:
+            pass
         self._show_candidates_placeholder("正在后台探测编码…")
         self._show_message_in_preview("正在读取文件并探测编码，请稍候…")
         self._sync_context_buttons()
@@ -872,61 +1027,120 @@ class PreviewPage:
 
     def _make_candidate_row(self, res: probe.ProbeResult) -> None:
         theme = self.theme
-        row = tk.Frame(self.cand_scroll.inner, bg=Colors.BG_CARD, cursor="hand2")
-        row.pack(fill=tk.X, padx=theme.px(4), pady=theme.px(1))
-        inner = tk.Frame(row, bg=Colors.BG_CARD, cursor="hand2")
-        inner.pack(fill=tk.X, padx=theme.px(8), pady=theme.px(7))
-        name = tk.Label(
-            inner, text=res.display_name, font=theme.fonts["small_bold"],
-            fg=Colors.TEXT_PRIMARY, bg=Colors.BG_CARD, anchor=tk.W, width=13, cursor="hand2",
+        px = theme.px
+        row = _CandRowCanvas(
+            self.cand_scroll.inner, bg=Colors.BG_CARD, height=px(40),
+            highlightthickness=0, bd=0, cursor="hand2", takefocus=0,
         )
-        name.pack(side=tk.LEFT)
-        track_w = theme.px(56)
-        track_h = theme.px(4)
-        track = tk.Canvas(inner, width=track_w, height=track_h, bg=Colors.BG_CARD,
-                          highlightthickness=0, bd=0, cursor="hand2")
-        track.pack(side=tk.LEFT, padx=(theme.px(6), theme.px(6)))
-        track_bg = track.create_rectangle(0, 0, track_w, track_h,
-                                          fill=Colors.BORDER, outline=Colors.BORDER)
-        ratio = max(0.0, min(100.0, res.score)) / 100.0
-        fill_w = max(2, int(round(track_w * ratio)))
-        fill_id = track.create_rectangle(0, 0, fill_w, track_h,
-                                         fill=Colors.TEXT_FAINT, outline=Colors.TEXT_FAINT)
-        score = tk.Label(
-            inner, text=_fmt_pct(res.score), font=theme.fonts["small"],
-            fg=Colors.TEXT_MUTED, bg=Colors.BG_CARD, width=6, anchor=tk.E, cursor="hand2",
-        )
-        score.pack(side=tk.RIGHT)
-        self._cand_rows[res.codec] = {
-            "frame": row, "inner": inner, "name": name, "track": track,
-            "track_bg": track_bg, "fill": fill_id, "score": score, "res": res,
+        row.pack(fill=tk.X, padx=px(6), pady=px(1))
+        recommended = bool(self.results) and res.codec == self.results[0].codec
+        badge = _BadgeRef("推荐") if recommended else None
+        codec = res.codec
+        self._cand_rows[codec] = {
+            "frame": row, "res": res, "badge": badge,
+            "selected": False, "hover": False,
         }
-        callback = lambda _e=None, codec=res.codec: self._select_codec_by_click(codec)
-        for widget in (row, inner, name, track, score):
-            widget.bind("<Button-1>", callback)
+        row.bind("<Configure>", lambda _e=None, c=codec: self._paint_candidate_row(c))
+        row.bind("<Button-1>", lambda _e=None, c=codec: self._select_codec_by_click(c))
+        row.bind("<Enter>", lambda _e=None, c=codec: self._hover_candidate(c, True))
+        row.bind("<Leave>", lambda _e=None, c=codec: self._hover_candidate(c, False))
 
-    def _style_candidate(self, codec: str, selected: bool) -> None:
+    def _hover_candidate(self, codec: str, entering: bool) -> None:
         refs = self._cand_rows.get(codec)
         if not refs:
             return
-        bg = Colors.PRIMARY_SOFT if selected else Colors.BG_CARD
-        fg = Colors.PRIMARY_SOFT_FG if selected else Colors.TEXT_PRIMARY
-        for key in ("frame", "inner", "name", "track", "score"):
-            try:
-                refs[key].configure(bg=bg)
-            except Exception:
-                pass
-        refs["name"].configure(fg=fg)
-        refs["score"].configure(fg=Colors.PRIMARY_SOFT_FG if selected else Colors.TEXT_MUTED)
+        refs["hover"] = bool(entering)
+        self._paint_candidate_row(codec)
+
+    def _paint_candidate_row(self, codec: str) -> None:
+        """在 Canvas 上自绘一行候选：圆角底、选中强调条、方案名、推荐徽标、评分条。"""
+        refs = self._cand_rows.get(codec)
+        if not refs:
+            return
+        row = refs["frame"]
+        res = refs["res"]
         try:
-            refs["track"].itemconfigure(refs["track_bg"],
-                                        fill=Colors.PRIMARY_SOFT_BORDER if selected else Colors.BORDER,
-                                        outline=Colors.PRIMARY_SOFT_BORDER if selected else Colors.BORDER)
-            refs["track"].itemconfigure(refs["fill"],
-                                        fill=Colors.PRIMARY if selected else Colors.TEXT_FAINT,
-                                        outline=Colors.PRIMARY if selected else Colors.TEXT_FAINT)
+            w = int(row.winfo_width())
+            h = int(row.winfo_height())
         except Exception:
-            pass
+            return
+        if w <= 4 or h <= 4:
+            return
+        px = self.theme.px
+        selected = bool(refs.get("selected"))
+        hover = bool(refs.get("hover"))
+        bg = Colors.TREE_SELECT if selected else (
+            Colors.BG_SUBTLE if hover else Colors.BG_CARD)
+        outline = Colors.BORDER if selected else (
+            Colors.BORDER_LIGHT if hover else Colors.BG_CARD)
+        try:
+            row.set_state_bg(bg)
+            row.delete("all")
+        except Exception:
+            return
+        draw_round_rect(row, 1, 1, w - 1, h - 1, px(10), fill=bg, outline=outline)
+        cy = h / 2.0
+        fg = Colors.TEXT_STRONG if selected else Colors.TEXT_PRIMARY
+        if selected:
+            draw_round_rect(row, px(5), cy - px(9), px(5) + px(3), cy + px(9),
+                            px(1.5), fill=Colors.TEXT_SECONDARY)
+
+        name_font = self._font_cand_name
+        score_font = self._font_cand_small
+        score_text = _fmt_pct(res.score)
+        score_w = score_font.measure(score_text)
+        recommended = bool(self.results) and res.codec == self.results[0].codec
+        badge_w = 0
+        if recommended:
+            badge_w = self._font_cand_tiny.measure("推荐") + 2 * px(6)
+
+        x = px(16)
+        reserve = px(12) + score_w + px(10) + px(40)
+        if recommended:
+            reserve += badge_w + px(8)
+        name_max = max(px(28), int(w - x - reserve))
+        name_text = _fit_canvas_text(name_font, res.display_name, name_max)
+        row.create_text(x, cy, text=name_text, font=name_font, fill=fg, anchor="w")
+        x += name_font.measure(name_text) if name_text else 0
+
+        if recommended:
+            bx1 = x + px(8)
+            bh = px(18)
+            draw_round_rect(row, bx1, cy - bh / 2.0, bx1 + badge_w, cy + bh / 2.0,
+                            bh / 2.0, fill=Colors.PRIMARY)
+            row.create_text(bx1 + badge_w / 2.0, cy, text="推荐",
+                            font=self._font_cand_tiny, fill="#FFFFFF", anchor="center")
+            x = bx1 + badge_w
+
+        row.create_text(w - px(12), cy, text=score_text, font=score_font,
+                        fill=Colors.TEXT_SECONDARY if selected else Colors.TEXT_MUTED,
+                        anchor="e")
+        tx1 = x + px(12)
+        tx2 = w - px(12) - score_w - px(10)
+        if tx2 - tx1 >= px(16):
+            th = px(5)
+            draw_round_rect(row, tx1, cy - th / 2.0, tx2, cy + th / 2.0, th / 2.0,
+                            fill=Colors.BORDER_STRONG if selected else Colors.BORDER)
+            ratio = max(0.0, min(100.0, res.score)) / 100.0
+            fill_w = max(th, (tx2 - tx1) * ratio)
+            fill_c = Colors.TEXT_SECONDARY if selected else Colors.TEXT_FAINT
+            draw_round_rect(row, tx1, cy - th / 2.0, min(tx2, tx1 + fill_w),
+                            cy + th / 2.0, th / 2.0, fill=fill_c)
+
+    def _redraw_candidate_track(self, codec: str) -> None:
+        self._paint_candidate_row(codec)
+
+    def _style_candidate(self, codec: str, selected: bool) -> None:
+        """刷新候选行外观。
+
+        绿色只留给「推荐」徽标；「当前正在预览」用中性石色底 + 左侧强调条表达，
+        两者不共用同一套绿色，避免把「点了这一行」误读成「这一行是推荐」。
+        """
+        refs = self._cand_rows.get(codec)
+        if not refs:
+            return
+        refs["selected"] = bool(selected)
+        self._paint_candidate_row(codec)
 
     def _select_codec_by_click(self, codec: str) -> None:
         if self._busy:
@@ -1326,8 +1540,25 @@ class PreviewPage:
         self.main.set_status(message, kind="warning" if extra_replacement else "idle")
         self.main.show_toast(message, kind="warning" if extra_replacement else "success")
         self.root.after(
-            10, lambda p=saved.saved_path, c=saved.encoding: self.start_probe(p, prefer_codec=c)
+            10, lambda p=saved.saved_path, c=saved.encoding: self._reprobe_saved(p, c)
         )
+
+    def _reprobe_saved(self, path: str, codec: str) -> None:
+        """另存成功后重新探测保存结果，并保留往返上下文与「交付完成」标记。"""
+        if self._closed:
+            return
+        rc = self.return_context
+        if rc:
+            # 保留「从文件名转换进入」的往返关系；带回编码更新为刚保存的目标编码
+            self.start_probe(path, prefer_codec=codec,
+                             origin="rename", origin_codec=codec)
+        else:
+            self.start_probe(path, prefer_codec=codec)
+        self.delivered = True
+        try:
+            self.main.refresh_context_rail()
+        except Exception:
+            pass
 
     def _launch_external(self, path: str) -> None:
         if sys.platform == "win32":
@@ -1406,6 +1637,7 @@ class PreviewPage:
         initial = str(path.with_name(f"{path.stem}_encoding_report.md"))
         dest = filedialog.asksaveasfilename(
             parent=self.root, title="导出诊断报告", initialfile=os.path.basename(initial),
+            initialdir=os.path.dirname(self.current_path) or None,
             defaultextension=".md",
             filetypes=[("Markdown 报告", "*.md"), ("JSON 报告", "*.json")],
         )
@@ -1432,6 +1664,7 @@ class PreviewPage:
         if res is None:
             return
         note = self.main.apply_encoding_to_rename(res.codec)
+        self._mark_delivered()
         _log.info("已将编码 %s 应用到文件名转换", res.codec)
         self.main.show_toast(
             f"已将编码 {res.codec} 写入文件名转换的源编码{note}",
@@ -1443,7 +1676,16 @@ class PreviewPage:
         if res is None:
             return
         self.main.return_encoding_from_preview(res.codec)
+        self._mark_delivered()
         _log.info("已带回编码 %s 返回文件名转换", res.codec)
+
+    def _mark_delivered(self) -> None:
+        """标记当前文件已完成另存 / 带回编码交付，并刷新右侧任务进展。"""
+        self.delivered = True
+        try:
+            self.main.refresh_context_rail()
+        except Exception:
+            pass
 
     def _show_more_menu(self) -> None:
         try:
@@ -1468,6 +1710,7 @@ class PreviewPage:
             "path": self.current_path,
             "codec": self.selected_codec,
             "return_context": dict(self.return_context) if self.return_context else None,
+            "delivered": bool(self.delivered),
         }
 
     def import_state(self, data: dict) -> None:
@@ -1483,6 +1726,8 @@ class PreviewPage:
                 )
             else:
                 self.start_probe(path, prefer_codec=data.get("codec"))
+            if data.get("delivered"):
+                self._mark_delivered()
         else:
             self._show_welcome()
 
@@ -1490,6 +1735,10 @@ class PreviewPage:
     def on_close(self) -> None:
         self._closed = True
         if getattr(self, "more_menu", None) is not None:
+            try:
+                self.more_menu.hide()
+            except Exception:
+                pass
             try:
                 self.more_menu.destroy()
             except Exception:

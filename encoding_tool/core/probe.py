@@ -147,6 +147,10 @@ def _build_common_regex(extra: str = ""):
 _COMMON_CHAR_RE = _build_common_regex()
 _COMMON_CHAR_CYR_RE = _build_common_regex("".join(sorted(_COMMON_CYRILLIC)))
 
+# 拉丁编码的非 ASCII 字符（重音字母）全量视为常见：法/德/西文里 ä ö ü é 之类
+# 本身就是正常字符，不能因为不在 ASCII 常见集里就算"不合理"。
+_LATIN_BROAD_RE = re.compile("[A-Za-z\u00c0-\u024f\u1e00-\u1eff]")
+
 
 def find_mojibake(text: str) -> list[str]:
     """返回命中的乱码特征串（每个特征串最多记一次）。"""
@@ -391,6 +395,49 @@ def common_char_ratio(text: str, codec: str | None = None) -> float:
     return min(1.0, common / total)
 
 
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
+
+
+def non_ascii_plausibility(text: str, codec: str | None = None) -> float:
+    """非 ASCII 子集上的常见字符占比。
+
+    ``common_char_ratio`` 统计全部字符，而 ASCII 部分（逗号、数字、空格）在任何
+    单字节编码下解码结果完全相同，属于共享噪声——一份 GBK 导出的 CSV 无论用
+    GBK 还是 KOI8-R 解码，ASCII 占比都一样高，区分度被抹平。只看非 ASCII 子集
+    才能反映"解码出的非 ASCII 字符像不像该编码预期的文字"。
+
+    返回值范围 0.0–1.0；纯 ASCII 文本返回 1.0（不提供任何负面信号）。
+    """
+    if not text:
+        return 1.0
+    non_ascii = "".join(_NON_ASCII_RE.findall(text))
+    if not non_ascii:
+        return 1.0
+    scripts = expected_scripts(codec) if codec is not None else ()
+    if "cyrillic" in scripts:
+        pattern = _COMMON_CHAR_CYR_RE
+    elif "latin" in scripts:
+        pattern = _LATIN_BROAD_RE
+    else:
+        pattern = _COMMON_CHAR_RE
+    return min(1.0, len(pattern.findall(non_ascii)) / len(non_ascii))
+
+
+def cyrillic_purity(text: str) -> float:
+    """非 ASCII 子集中落在俄语常用字母集内的占比。
+
+    真俄文的非 ASCII 字符几乎全是常用西里尔字母（≈1.0）；而 GBK / Shift_JIS
+    字节被 KOI8-R、CP1251 误读出的"伪西里尔"会混入大量制表符、框线与罕见字母
+    （实测 0.47–0.60）。这是区分两者的可靠信号。
+    """
+    if not text:
+        return 1.0
+    non_ascii = "".join(_NON_ASCII_RE.findall(text))
+    if not non_ascii:
+        return 1.0
+    return min(1.0, len(_COMMON_CHAR_CYR_RE.findall(non_ascii)) / len(non_ascii))
+
+
 # ── 二进制判定 ──────────────────────────────────────────────────
 def binary_check(data: bytes) -> bool:
     """返回 True 表示看起来是二进制数据而非文本。"""
@@ -427,7 +474,6 @@ _SOURCE_EXTENSIONS = {
     ".css", ".scss", ".ini", ".cfg", ".toml", ".yaml", ".yml", ".sql",
     ".md", ".mk", ".cmake", ".lua",
 }
-_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
 
 
 def is_source_file(filename: str, text_head: str = "") -> bool:
@@ -476,6 +522,8 @@ def compute_score(
     error_at_tail: bool = True,
     word_struct_ratio: float = 0.0,
     plausibility: float = 1.0,
+    non_ascii_plausibility: float = 1.0,
+    cyrillic_purity: float = 1.0,
 ) -> float:
     """按方案 §3.6 公式计算 0–100 置信度（含少量调参修正）。
 
@@ -486,8 +534,12 @@ def compute_score(
     真正的俄文散文必然带空格与标点，而 GBK / Shift_JIS 字节被 KOI8-R、CP1251
     解码出的"伪西里尔"一个空格都没有。
 
-    plausibility 是常见字符占比。实测正确编码均 >= 0.66，误读多在 0.23–0.42，
-    因此低于 0.5 时按差距扣分，避免多种误读编码与正确编码并列满分。
+    plausibility 是全量常见字符占比；non_ascii_plausibility 只统计非 ASCII 子集。
+    实测正确编码的全量占比均 >= 0.66，误读多在 0.23–0.42，因此低于 0.5 时按差距
+    扣分，避免多种误读编码与正确编码并列满分。
+
+    cyrillic_purity 是非 ASCII 子集中俄语常用字母的占比，仅对西里尔编码生效：
+    真俄文 ≈ 1.0，GBK / Shift_JIS 字节被误读出的"伪西里尔"实测 0.47–0.60。
     """
     codec = normalize(codec)
     denom = max(1, text_len)
@@ -520,6 +572,10 @@ def compute_score(
                 score -= 35.0
             elif word_struct_ratio < 0.05:
                 score -= 15.0
+            # 伪西里尔识别：非 ASCII 子集里混了大量制表符/框线/罕见字母。
+            # 真俄文 ≈ 1.0，GBK/Shift_JIS 字节误读实测 0.47–0.60。
+            if cyrillic_purity < 0.75:
+                score -= min(35.0, 100.0 * (0.75 - cyrillic_purity))
 
     if codec in ("latin-1", "cp437"):
         score -= 20.0
@@ -527,6 +583,11 @@ def compute_score(
     # 常见字符占比过低说明解码结果不像自然语言（典型误读），按差距扣分
     if plausibility < 0.5:
         score -= min(20.0, 60.0 * (0.5 - plausibility))
+    # 非 ASCII 子集完全不像该编码预期的文字（如 GBK 字节被 Big5 读成乱码汉字）：
+    # 全量占比被共享的 ASCII 部分稀释，这里只看非 ASCII 才拉得开。
+    # 阈值取 0.2 而非 0.5，避免误伤生僻字与繁体中文（实测 0.09–0.41）。
+    if non_ascii_plausibility < 0.2:
+        score -= min(20.0, 100.0 * (0.2 - non_ascii_plausibility))
 
     if is_source and ascii_ratio >= 0.3:
         score += 10.0
@@ -662,6 +723,8 @@ def decode_one(data: bytes, codec: str, filename: str = "",
     ascii_ratio = ascii_struct_ratio(analysis_text)
     word_struct = word_struct_ratio(analysis_text)
     plausibility = common_char_ratio(analysis_text, codec)
+    na_plaus = non_ascii_plausibility(analysis_text, codec)
+    cyr_purity = cyrillic_purity(analysis_text)
     score = compute_score(
         codec,
         strict_ok=strict_ok,
@@ -676,6 +739,8 @@ def decode_one(data: bytes, codec: str, filename: str = "",
         error_at_tail=error_at_tail,
         word_struct_ratio=word_struct,
         plausibility=plausibility,
+        non_ascii_plausibility=na_plaus,
+        cyrillic_purity=cyr_purity,
     )
 
     head = text.split("\n", 1)[0].rstrip("\r")

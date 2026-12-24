@@ -8,7 +8,9 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from ..config import CANDIDATE_ENCODINGS, Colors
+from .animation import fade_in_window
 from ..core.encodings import normalize
+from .widgets import CheckBox, FlatButton, RoundedBox
 
 _BOM_CODECS = {"utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32"}
 
@@ -51,23 +53,27 @@ def show_text_dialog(parent, theme, title: str, message: str, details: str = "",
     ).pack(fill=tk.X, padx=pad, pady=(pad, theme.px(8)))
 
     if details:
-        frame = tk.Frame(win, bg=Colors.BG_CARD)
-        frame.pack(fill=tk.BOTH, expand=True, padx=pad, pady=(0, theme.px(8)))
+        box = RoundedBox(win, theme, bg=Colors.FIELD_BG, border=Colors.BORDER_LIGHT,
+                         radius=12, shadow=False, auto_height=True)
+        box.pack(fill=tk.BOTH, expand=True, padx=pad, pady=(0, theme.px(8)))
+        frame = tk.Frame(box.body, bg=Colors.FIELD_BG)
+        frame.pack(fill=tk.BOTH, expand=True, padx=theme.px(6), pady=theme.px(6))
         text = tk.Text(
             frame,
             height=min(14, max(4, details.count("\n") + 1)),
             width=74,
             font=theme.fonts["mono"],
-            bg=Colors.BG_MAIN,
+            bg=Colors.FIELD_BG,
             fg=Colors.TEXT_PRIMARY,
             relief="flat",
             borderwidth=0,
-            highlightthickness=1,
-            highlightbackground=Colors.BORDER,
+            highlightthickness=0,
             wrap=tk.NONE,
         )
-        vsb = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=text.yview)
-        hsb = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=text.xview)
+        vsb = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=text.yview,
+                            style="Work.Vertical.TScrollbar")
+        hsb = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=text.xview,
+                            style="Work.Horizontal.TScrollbar")
         text.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
         text.grid(row=0, column=0, sticky="nsew")
         vsb.grid(row=0, column=1, sticky="ns")
@@ -79,20 +85,9 @@ def show_text_dialog(parent, theme, title: str, message: str, details: str = "",
 
     btn_frame = tk.Frame(win, bg=Colors.BG_CARD)
     btn_frame.pack(fill=tk.X, padx=pad, pady=(0, pad))
-    ok = tk.Button(
-        btn_frame,
-        text="确定",
-        command=win.destroy,
-        font=theme.fonts["body"],
-        fg=Colors.FG_HEADER,
-        bg=Colors.ACCENT if kind != "error" else Colors.DANGER,
-        activeforeground=Colors.FG_HEADER,
-        activebackground=Colors.ACCENT_HOVER,
-        borderwidth=0,
-        padx=theme.px(18),
-        pady=theme.px(4),
-        cursor="hand2",
-        relief="flat",
+    ok = FlatButton(
+        btn_frame, theme, "确定", win.destroy,
+        variant="danger" if kind == "error" else "primary", padx=18, pady=5,
     )
     ok.pack(side=tk.RIGHT)
     if details:
@@ -104,19 +99,9 @@ def show_text_dialog(parent, theme, title: str, message: str, details: str = "",
             except Exception:
                 pass
 
-        tk.Button(
-            btn_frame,
-            text="复制详情",
-            command=copy_details,
-            font=theme.fonts["small"],
-            fg=Colors.TEXT_PRIMARY,
-            bg=Colors.BG_SUBTLE,
-            activebackground=Colors.BORDER_STRONG,
-            borderwidth=0,
-            padx=theme.px(10),
-            pady=theme.px(4),
-            cursor="hand2",
-            relief="flat",
+        FlatButton(
+            btn_frame, theme, "复制详情", copy_details,
+            variant="secondary", padx=10, pady=4, font_key="small",
         ).pack(side=tk.RIGHT, padx=(0, theme.px(8)))
     win.bind("<Return>", lambda e: win.destroy())
     win.bind("<Escape>", lambda e: win.destroy())
@@ -128,8 +113,26 @@ def show_text_dialog(parent, theme, title: str, message: str, details: str = "",
         win.geometry(f"+{px}+{py}")
     except Exception:
         pass
+    # Apple 风格弹窗入场：映射前置全透明，可见后 160ms 淡入
+    try:
+        win.attributes("-alpha", 0.0)
+    except Exception:
+        pass
+    try:
+        win.wait_visibility(win)
+    except Exception:
+        pass
+    try:
+        fade_in_window(parent, win)
+    except Exception:
+        try:
+            win.attributes("-alpha", 1.0)
+        except Exception:
+            pass
     try:
         win.grab_set()
+        win.lift()
+        win.focus_force()
     except Exception:
         pass
     parent.wait_window(win)
@@ -163,8 +166,10 @@ def ask_save_options(parent, theme, default_path: str, default_codec: str = "utf
     path_entry = tk.Entry(
         body, textvariable=path_var, font=theme.fonts["body"], width=48,
         relief="flat", highlightthickness=1, highlightbackground=Colors.BORDER,
+        highlightcolor=Colors.PRIMARY, bg=Colors.FIELD_BG, fg=Colors.TEXT_PRIMARY,
+        insertbackground=Colors.TEXT_PRIMARY, bd=0,
     )
-    path_entry.grid(row=0, column=1, sticky="ew", pady=theme.px(5))
+    path_entry.grid(row=0, column=1, sticky="ew", pady=theme.px(5), ipady=theme.px(4))
 
     def browse():
         directory = os.path.dirname(path_var.get()) or None
@@ -175,11 +180,8 @@ def ask_save_options(parent, theme, default_path: str, default_codec: str = "utf
         if chosen:
             path_var.set(chosen)
 
-    tk.Button(
-        body, text="浏览…", command=browse, font=theme.fonts["body"],
-        fg=Colors.FG_HEADER, bg=Colors.ACCENT, activeforeground=Colors.FG_HEADER,
-        activebackground=Colors.ACCENT_HOVER, borderwidth=0,
-        padx=theme.px(10), pady=theme.px(3), cursor="hand2", relief="flat",
+    FlatButton(
+        body, theme, "浏览…", browse, variant="primary", padx=10, pady=4,
     ).grid(row=0, column=2, padx=(theme.px(6), 0), pady=theme.px(5))
 
     row_label("目标编码", 1)
@@ -199,17 +201,14 @@ def ask_save_options(parent, theme, default_path: str, default_codec: str = "utf
     row_label("选项", 3)
     opt_frame = tk.Frame(body, bg=Colors.BG_CARD)
     opt_frame.grid(row=3, column=1, columnspan=2, sticky="w", pady=theme.px(5))
-    bom_cb = tk.Checkbutton(
-        opt_frame, text="写入 BOM", variable=bom_var,
-        font=theme.fonts["body"], bg=Colors.BG_CARD, activebackground=Colors.BG_CARD,
-        fg=Colors.TEXT_PRIMARY, selectcolor=Colors.BG_CARD,
-        disabledforeground=Colors.DISABLED_FG,
+    bom_cb = CheckBox(
+        opt_frame, theme, text="写入 BOM", variable=bom_var, bg=Colors.BG_CARD,
+        font_key="body",
     )
-    bom_cb.pack(side=tk.LEFT, padx=(0, theme.px(12)))
-    tk.Checkbutton(
-        opt_frame, text="保存前备份原文件（.bak）", variable=backup_var,
-        font=theme.fonts["body"], bg=Colors.BG_CARD, activebackground=Colors.BG_CARD,
-        fg=Colors.TEXT_PRIMARY, selectcolor=Colors.BG_CARD,
+    bom_cb.pack(side=tk.LEFT, padx=(0, theme.px(14)))
+    CheckBox(
+        opt_frame, theme, text="保存前备份原文件（.bak）", variable=backup_var,
+        bg=Colors.BG_CARD, font_key="body",
     ).pack(side=tk.LEFT)
 
     bom_note_var = tk.StringVar(value="")
@@ -261,16 +260,13 @@ def ask_save_options(parent, theme, default_path: str, default_codec: str = "utf
         })
         win.destroy()
 
-    tk.Button(
-        btn_frame, text="取消", command=win.destroy, font=theme.fonts["body"],
-        fg=Colors.TEXT_PRIMARY, bg=Colors.BG_SUBTLE, activebackground=Colors.BORDER_STRONG,
-        borderwidth=0, padx=theme.px(16), pady=theme.px(4), cursor="hand2", relief="flat",
+    FlatButton(
+        btn_frame, theme, "取消", win.destroy, variant="secondary",
+        padx=16, pady=5, font_key="body",
     ).pack(side=tk.RIGHT, padx=(theme.px(6), 0))
-    tk.Button(
-        btn_frame, text="保存", command=on_ok, font=theme.fonts["section"],
-        fg=Colors.FG_HEADER, bg=Colors.SUCCESS, activeforeground=Colors.FG_HEADER,
-        activebackground=theme.darken(Colors.SUCCESS), borderwidth=0,
-        padx=theme.px(18), pady=theme.px(4), cursor="hand2", relief="flat",
+    FlatButton(
+        btn_frame, theme, "保存", on_ok, variant="success",
+        padx=18, pady=5, font_key="button",
     ).pack(side=tk.RIGHT)
 
     win.bind("<Escape>", lambda e: win.destroy())
@@ -288,8 +284,26 @@ def ask_save_options(parent, theme, default_path: str, default_codec: str = "utf
             path_entry.selection_range(start, start + stem_len)
     except Exception:
         pass
+    # Apple 风格弹窗入场：映射前置全透明，可见后 160ms 淡入
+    try:
+        win.attributes("-alpha", 0.0)
+    except Exception:
+        pass
+    try:
+        win.wait_visibility(win)
+    except Exception:
+        pass
+    try:
+        fade_in_window(parent, win)
+    except Exception:
+        try:
+            win.attributes("-alpha", 1.0)
+        except Exception:
+            pass
     try:
         win.grab_set()
+        win.lift()
+        win.focus_force()
     except Exception:
         pass
     parent.wait_window(win)

@@ -682,3 +682,170 @@ class TestMenuAndResize(unittest.TestCase):
         # 选中态与推荐绿色不同：中性暖石色底
         self.assertEqual(page._cand_rows["koi8-r"]["frame"].cget("bg"), Colors.TREE_SELECT)
         self.assertEqual(page._cand_rows["gbk"]["frame"].cget("bg"), Colors.BG_CARD)
+
+    # ── 行级绘制尾沿防抖：突发有界 + 终态按最终宽度重绘 ──────────
+    @staticmethod
+    def _pump_until(cond, root, timeout: float = 1.5) -> bool:
+        """泵事件直到条件成立（40ms 尾沿定时器需先到期再 update）。"""
+        import time
+        deadline = time.time() + timeout
+        while True:
+            root.update()
+            if cond():
+                return True
+            if time.time() >= deadline:
+                return bool(cond())
+            time.sleep(0.01)
+
+    def test_candidate_row_configure_paint_is_bounded(self):
+        """候选行：50 次突发 Configure 每行最多画 1 次，缩放终态宽度正确。"""
+        import time
+        from encoding_tool.core import probe
+        from encoding_tool.ui import debounce as db
+
+        page = self.main.preview_page
+        self.main._set_active_page("preview")
+        px = self.main.theme.px
+        self.root.deiconify()
+        self.root.geometry(f"{px(1040)}x{px(700)}+40+40")
+        self.root.update()
+
+        def mk(codec, name, score):
+            return probe.ProbeResult(
+                codec=codec, display_name=name, strict_ok=True,
+                error_offset=None, error_reason=None, text="中文测试",
+                decoded_ratio=1.0, anomalies=[], score=score, plausibility=0.9,
+            )
+
+        page.results = [mk("gbk", "GBK", 98.0), mk("koi8-r", "KOI8-R", 90.0)]
+        page.result_by_codec = {r.codec: r for r in page.results}
+        page._rebuild_candidates(preserve=False)
+        self.root.update()
+        rows = list(page._cand_rows)
+        self.assertTrue(rows, "应构造出候选行")
+
+        count = [0]
+        orig = page._paint_candidate_row
+
+        def counting(codec):
+            count[0] += 1
+            return orig(codec)
+
+        page._paint_candidate_row = counting
+
+        def flushed() -> bool:
+            return not page._cand_pending and \
+                not db.has_pending(page, "cand_rows")
+
+        n0 = count[0]
+        for _ in range(50):
+            for codec in rows:
+                page._queue_candidate_paint(codec)
+        self.assertEqual(count[0], n0, "防抖窗口内不得同步绘制")
+        self.assertTrue(self._pump_until(flushed, self.root),
+                        "尾沿到期后必须完成 flush（最终状态不能漏画）")
+        delta = count[0] - n0
+        self.assertGreaterEqual(delta, 1, "flush 应至少绘制一次")
+        self.assertLessEqual(delta, len(rows),
+                             f"每行最多重画一次：{delta} 次 / {len(rows)} 行")
+        for codec in rows:
+            refs = page._cand_rows[codec]
+            self.assertEqual(refs["_paint_key"][0], refs["frame"].winfo_width(),
+                             "flush 后行必须按当前宽度绘制")
+
+        # 缩放：左栏 340→236（窄布局）让候选行真实变窄——窗口有 minsize
+        # 下限（px(1000)），几何缩放跨不过断点，直接切布局等价且稳定。
+        # 尾沿后必须按最终宽度重绘。上界放宽到 2×行数——update() 泵若跨过
+        # 40ms 窗口会在泵内先补画一轮、泵后残留 Configure 再来一轮，属于
+        # 时序抖动（设计要求计数断言用宽容阈值）；严格「每行 ≤1 次」已由
+        # 上面的同步突发段锁死。
+        n1 = count[0]
+        page._apply_narrow_layout(True)
+        self.root.update()
+        self.assertTrue(self._pump_until(flushed, self.root))
+        self.assertLessEqual(count[0] - n1, 2 * len(rows),
+                             f"缩放补画必须有界：{count[0] - n1} 次 / {len(rows)} 行")
+        self.assertGreaterEqual(count[0] - n1, 1, "缩放后必须补画")
+        for codec in rows:
+            refs = page._cand_rows[codec]
+            self.assertEqual(refs["_paint_key"][0], refs["frame"].winfo_width(),
+                             "缩放结束后不得残留旧尺寸画面")
+
+        # 交互路径必须同步（点选 / 悬停零延迟）
+        before = count[0]
+        page._hover_candidate(rows[0], True)
+        self.assertEqual(count[0], before + 1, "悬停必须同步重绘")
+        page._hover_candidate(rows[0], False)
+        self.assertEqual(count[0], before + 2, "移出必须同步重绘")
+
+    def test_scheme_row_configure_paint_is_bounded(self):
+        """方案行：突发 Configure 每行最多画 1 次，缩放终态宽度正确、悬停同步。"""
+        import os
+        import tempfile
+        import time
+        from encoding_tool.ui import debounce as db
+
+        rp = self.main.rename_page
+        self.main._set_active_page("rename")
+        px = self.main.theme.px
+        self.root.deiconify()
+        self.root.geometry(f"{px(1040)}x{px(700)}+40+40")
+        self.root.update()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(6):
+                with open(os.path.join(tmp, f"Ã©{i}.txt"), "w",
+                          encoding="utf-8") as fh:
+                    fh.write("x")
+            rp.state.add_paths([tmp])
+            rp._refresh_schemes(sync=True)
+            self.root.update()
+            self.assertTrue(rp._scheme_rows, "应构造出方案行")
+
+            count = [0]
+            orig = rp._paint_scheme_row
+
+            def counting(index):
+                count[0] += 1
+                return orig(index)
+
+            rp._paint_scheme_row = counting
+
+            def flushed() -> bool:
+                return not rp._scheme_pending and \
+                    not db.has_pending(rp, "scheme_rows")
+
+            n0 = count[0]
+            for _ in range(50):
+                for index in range(len(rp._scheme_rows)):
+                    rp._queue_scheme_paint(index)
+            self.assertEqual(count[0], n0, "防抖窗口内不得同步绘制")
+            self.assertTrue(self._pump_until(flushed, self.root),
+                            "尾沿到期后必须完成 flush")
+            delta = count[0] - n0
+            self.assertGreaterEqual(delta, 1)
+            self.assertLessEqual(delta, len(rp._scheme_rows),
+                                 f"每行最多重画一次：{delta} 次")
+            for item in rp._scheme_rows:
+                self.assertEqual(item["_paint_key"][0],
+                                 item["canvas"].winfo_width(),
+                                 "flush 后行必须按当前宽度绘制")
+
+            # 缩放：有界补画 + 终态按最终宽度重绘（上界 2×行数：update 泵
+            # 跨过 40ms 窗口时可能补画两轮，严格每行 ≤1 次由同步突发段锁死）
+            n1 = count[0]
+            self.root.geometry(f"{px(1000)}x{px(660)}+40+40")
+            self.root.update()
+            self.assertTrue(self._pump_until(flushed, self.root))
+            self.assertLessEqual(count[0] - n1, 2 * len(rp._scheme_rows),
+                                 "缩放补画必须有界")
+            self.assertGreaterEqual(count[0] - n1, 1, "缩放后必须补画")
+            for item in rp._scheme_rows:
+                self.assertEqual(item["_paint_key"][0],
+                                 item["canvas"].winfo_width(),
+                                 "缩放结束后不得残留旧尺寸画面")
+
+            # 交互路径同步
+            before = count[0]
+            rp._hover_scheme_row(0, True)
+            self.assertEqual(count[0], before + 1, "悬停必须同步重绘")

@@ -362,34 +362,7 @@ class Theme:
             background=[("active", Colors.BG_SUBTLE)],
         )
 
-        # 下拉框
-        style.configure(
-            "TCombobox",
-            font=self.fonts["body"],
-            fieldbackground=Colors.FIELD_BG,
-            background=Colors.FIELD_BG,
-            foreground=Colors.TEXT_PRIMARY,
-            arrowcolor=Colors.TEXT_SECONDARY,
-            bordercolor=Colors.BORDER,
-            lightcolor=Colors.FIELD_BG,
-            darkcolor=Colors.FIELD_BG,
-            padding=(self.px(9), self.px(4)),
-            arrowsize=self.px(10),
-            relief="flat",
-        )
-        style.map(
-            "TCombobox",
-            fieldbackground=[("readonly", Colors.FIELD_BG), ("disabled", Colors.BG_SUBTLE)],
-            foreground=[("readonly", Colors.TEXT_PRIMARY), ("disabled", Colors.TEXT_FAINT)],
-            background=[("active", Colors.FIELD_BG), ("disabled", Colors.BG_SUBTLE)],
-            selectbackground=[("readonly", Colors.FIELD_BG)],
-            selectforeground=[("readonly", Colors.TEXT_PRIMARY)],
-            bordercolor=[("focus", Colors.PRIMARY_SOFT_BORDER), ("active", Colors.BORDER_STRONG),
-                         ("disabled", Colors.BORDER)],
-            lightcolor=[("readonly", Colors.FIELD_BG), ("disabled", Colors.BG_SUBTLE)],
-            darkcolor=[("readonly", Colors.FIELD_BG), ("disabled", Colors.BG_SUBTLE)],
-            arrowcolor=[("disabled", Colors.TEXT_FAINT)],
-        )
+        # 下拉框已改为自绘 DropDown（ui/widgets.py），TCombobox 样式随之移除
 
         # 进度条（仅状态栏使用）
         style.configure(

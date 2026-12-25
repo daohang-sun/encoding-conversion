@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""无边框窗口（macOS 风格）测试：红绿灯、缩放把手、开关与清理。
+"""无边框窗口（Win11 风格）测试：标题栏按钮、缩放把手、开关与清理。
 
 只验证结构与状态机，不真正移动 / 缩放屏幕上的窗口（避免干扰测试机桌面）。
 """
@@ -30,64 +30,112 @@ class TestFramelessWindow(unittest.TestCase):
         except Exception:
             pass
 
-    def test_lights_and_handles_created_when_enabled(self):
+    def _enabled_chrome(self) -> FramelessWindow:
         self.chrome = FramelessWindow(self.root)
         if not self.chrome.enabled:
             self.skipTest("当前平台未启用无边框窗口")
+        return self.chrome
+
+    def test_caption_buttons_created(self):
+        chrome = self._enabled_chrome()
         bar = tk.Frame(self.root)
-        lights = self.chrome.traffic_lights(bar)
-        self.assertIsNotNone(lights)
-        self.assertEqual(len(self.chrome._lights), 3)
-        kinds = [c._tl_kind for c in self.chrome._lights]
-        self.assertEqual(kinds, ["close", "min", "max"])
-        self.chrome.install_handles()
-        zones = sorted(h._resize_zone for h in self.chrome._handles)
+        frame = chrome.caption_buttons(bar)
+        self.assertIsNotNone(frame)
+        self.assertEqual(sorted(chrome._caption_btns), ["close", "max", "min"])
+        # pack 方向：容器贴右缘
+        self.assertEqual(str(frame.pack_info().get("side")), "right")
+        # 字形非空（系统图标字体或 ASCII 兜底）
+        for kind, item in chrome._caption_btns.items():
+            text = item["lbl"].cget("text")
+            self.assertTrue(str(text).strip(), f"{kind} 按钮字形为空")
+
+    def test_maximize_toggles_restore_glyph(self):
+        chrome = self._enabled_chrome()
+        bar = tk.Frame(self.root)
+        chrome.caption_buttons(bar)
+        self.assertFalse(chrome.maximized)
+        normal = chrome._caption_btns["max"]["lbl"].cget("text")
+        chrome.maximized = True
+        chrome._sync_caption_glyph()
+        restored = chrome._caption_btns["max"]["lbl"].cget("text")
+        self.assertNotEqual(normal, restored, "最大化后字形应切换为还原图标")
+        chrome.maximized = False
+        chrome._sync_caption_glyph()
+        self.assertEqual(chrome._caption_btns["max"]["lbl"].cget("text"), normal)
+
+    def test_caption_click_dispatch(self):
+        calls = []
+        chrome = FramelessWindow(self.root, on_close=lambda: calls.append("close"))
+        self.chrome = chrome
+        bar = tk.Frame(self.root)
+        chrome.caption_buttons(bar)
+        chrome._caption_click("close")
+        self.assertEqual(calls, ["close"])
+
+    def test_caption_hover_changes_color(self):
+        chrome = self._enabled_chrome()
+        bar = tk.Frame(self.root)
+        chrome.caption_buttons(bar)
+        item = chrome._caption_btns["close"]
+        base = item["lbl"].cget("bg")
+        chrome._caption_enter("close")
+        # 悬停目标色应与默认不同（关闭钮 → Win11 红）
+        from encoding_tool.config import Components
+        self.assertEqual(Components.CAPTION_CLOSE_HOVER, "#C42B1C")
+        # 直接调用状态取色验证状态机（补间是异步的，这里验证目标）
+        bg, fg = chrome._caption_colors("close", {"hover": True, "pressed": False})
+        self.assertEqual(bg, Components.CAPTION_CLOSE_HOVER)
+        self.assertEqual(fg, Components.CAPTION_GLYPH_ON_RED)
+        chrome._caption_leave("close")
+        bg2, _ = chrome._caption_colors("close", {"hover": False, "pressed": False})
+        self.assertEqual(bg2, base)
+
+    def test_install_handles_is_idempotent(self):
+        chrome = self._enabled_chrome()
+        chrome.install_handles()
+        first = len(chrome._handles)
+        chrome.install_handles()
+        self.assertEqual(len(chrome._handles), first, "重复安装不应叠加把手")
+
+    def test_handle_zones(self):
+        chrome = self._enabled_chrome()
+        chrome.install_handles()
+        zones = sorted(h._resize_zone for h in chrome._handles)
         # 4 边中的 3 边（上边仅左右角）+ 4 角 = 7 个把手
         self.assertEqual(zones, ["e", "ne", "nw", "s", "se", "sw", "w"])
 
-    def test_install_handles_is_idempotent(self):
-        self.chrome = FramelessWindow(self.root)
-        if not self.chrome.enabled:
-            self.skipTest("当前平台未启用无边框窗口")
-        self.chrome.install_handles()
-        first = len(self.chrome._handles)
-        self.chrome.install_handles()
-        self.assertEqual(len(self.chrome._handles), first, "重复安装不应叠加把手")
-
-    def test_shutdown_removes_handles_and_cancels_afters(self):
-        self.chrome = FramelessWindow(self.root)
-        if not self.chrome.enabled:
-            self.skipTest("当前平台未启用无边框窗口")
-        self.chrome.install_handles()
+    def test_shutdown_removes_handles(self):
+        chrome = self._enabled_chrome()
+        chrome.install_handles()
         bar = tk.Frame(self.root)
-        self.chrome.traffic_lights(bar)
-        self.chrome.shutdown()
-        self.assertEqual(self.chrome._handles, [])
-        self.assertIsNone(self.chrome._focus_after)
-        self.assertIsNone(self.chrome._lights_hover_after)
+        chrome.caption_buttons(bar)
+        chrome.shutdown()
+        self.assertEqual(chrome._handles, [])
 
-    def test_maximize_restore_state_machine(self):
-        """maximize/restore 只改状态与记录，几何交给补间（withdraw 窗口不动真实位置）。"""
-        self.chrome = FramelessWindow(self.root)
-        if not self.chrome.enabled:
-            self.skipTest("当前平台未启用无边框窗口")
-        self.assertFalse(self.chrome.maximized)
-        # 撤销态下 restore 不应报错
-        self.chrome.restore()
-        self.assertFalse(self.chrome.maximized)
+    def test_restore_without_maximize_is_noop(self):
+        chrome = self._enabled_chrome()
+        self.assertFalse(chrome.maximized)
+        chrome.restore()
+        self.assertFalse(chrome.maximized)
 
-    def test_close_callback_wired(self):
-        calls = []
-        chrome = FramelessWindow(self.root, on_close=lambda: calls.append(1))
-        self.chrome = chrome
-        bar = tk.Frame(self.root)
-        chrome.traffic_lights(bar)
-        # 直接调用关闭分发（不真的点 canvas，避免依赖坐标）
-        chrome._traffic_click("close")
-        self.assertEqual(calls, [1])
+    def test_native_window_env_escape(self):
+        """ENCODING_TOOL_NATIVE_WINDOW=1 必须整体回退原生窗口（Windows 上的真实逃生口）。"""
+        import os
+        old = os.environ.get("ENCODING_TOOL_NATIVE_WINDOW")
+        os.environ["ENCODING_TOOL_NATIVE_WINDOW"] = "1"
+        try:
+            chrome = FramelessWindow(self.root)
+            self.chrome = chrome
+            self.assertFalse(chrome.enabled, "逃生口开启时不得启用无边框")
+            chrome.install_handles()
+            self.assertEqual(chrome._handles, [])
+        finally:
+            if old is None:
+                os.environ.pop("ENCODING_TOOL_NATIVE_WINDOW", None)
+            else:
+                os.environ["ENCODING_TOOL_NATIVE_WINDOW"] = old
 
-    def test_disabled_without_windows_or_env_escape(self):
-        """非 Windows 平台（或环境变量开启时）不应启用无边框。"""
+    def test_disabled_without_windows(self):
         import sys
         chrome = FramelessWindow(self.root)
         self.chrome = chrome

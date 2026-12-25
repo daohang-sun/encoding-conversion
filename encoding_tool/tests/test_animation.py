@@ -86,6 +86,12 @@ class TestTween(unittest.TestCase):
         self.assertTrue(tw.cancelled)
 
     def test_cancel_all_targets_single_root(self):
+        # 本测试验证 cancel_all 的按 root 过滤，前提是「有运行中的动画」：
+        # 环境若开着减少动态效果，tween 创建即直跳终态并退出 _LIVE，
+        # cancel_all 自然数到 0。这里临时钉住动效开启，断言原样保留。
+        import os
+        old = os.environ.get("ENCODING_TOOL_REDUCE_MOTION")
+        os.environ["ENCODING_TOOL_REDUCE_MOTION"] = "0"
         other = tk.Tk()
         other.withdraw()
         try:
@@ -98,6 +104,10 @@ class TestTween(unittest.TestCase):
             cancel_all(other)
             self.assertTrue(tw2.cancelled)
         finally:
+            if old is None:
+                os.environ.pop("ENCODING_TOOL_REDUCE_MOTION", None)
+            else:
+                os.environ["ENCODING_TOOL_REDUCE_MOTION"] = old
             try:
                 other.destroy()
             except Exception:

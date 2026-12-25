@@ -55,6 +55,15 @@ EASINGS: dict[str, Callable[[float], float]] = {
 _LIVE: set["Tween"] = set()
 
 
+def _motion_enabled() -> bool:
+    """系统 / 环境变量的「减少动态效果」开关（config.Motion，懒加载防环）。"""
+    try:
+        from ..config import Motion
+        return Motion.enabled()
+    except Exception:
+        return True
+
+
 class Tween:
     """一次补间动画：从创建起按 duration 秒推进，逐帧回调 on_update(t)。"""
 
@@ -83,6 +92,20 @@ class Tween:
         self._cancelled = False
         self._t0 = time.monotonic()
         _LIVE.add(self)
+        # 减少动态效果（系统设置 / 环境变量）：直接跳到终态，不调度帧
+        if not _motion_enabled():
+            self._cancelled = True
+            _LIVE.discard(self)
+            try:
+                self._on_update(1.0)
+            except Exception:
+                pass
+            if self._on_done is not None:
+                try:
+                    self._on_done()
+                except Exception:
+                    pass
+            return
         try:
             # after 统一挂在顶层窗口上：宿主控件若先销毁，_step 会因回调
             # 抛错自行终止；反之挂在控件上会在 destroy 时留下失效命令名噪音。

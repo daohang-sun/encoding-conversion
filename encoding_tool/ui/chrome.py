@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
-"""无边框窗口控制（macOS 风格窗口）：红绿灯按钮、拖动移动、边缘缩放、
-最大化 / 还原动画、拖拽贴边（顶 = 最大化，左右 = 半屏）、Win11 圆角与投影。
+"""无边框窗口控制（Win11 风格）：标题栏按钮、拖动移动、边缘缩放、
+最大化 / 还原动画、拖拽贴边（顶 = 最大化，左右 = 半屏）、圆角与投影。
 
 设计要点：
 * 仅 Windows 启用 ``overrideredirect``；其他平台或 ``ENCODING_TOOL_NATIVE_WINDOW=1``
   时自动退化为原生窗口，测试与非 Windows 环境不受影响。
-* 标题栏由 ``main_window`` 构建，本模块只提供 ``traffic_lights()`` 控件与
+* 标题栏由 ``main_window`` 构建，本模块只提供 ``caption_buttons()``（最小化 /
+  最大化·还原 / 关闭，Segoe Fluent Icons 字形，悬停 / 按下按动效令牌过渡）与
   ``attach_titlebar()`` / ``make_draggable()`` 拖动绑定。
-* 缩放用 8 个贴边把手（上边仅左右角，与 macOS 一致），以 ``place`` 挂在根窗口
-  顶层；``install_handles()`` 幂等，可在 DPI 重建后重复调用。
+* 缩放用 8 个贴边把手（上边仅左右角），以 ``place`` 挂在根窗口顶层；
+  ``install_handles()`` 幂等，可在 DPI 重建后重复调用。
 * 所有 Win32 调用均在 try/except 内，任何一步失败只降级不崩窗。
 """
 
@@ -18,12 +19,11 @@ import ctypes
 import logging
 import os
 import sys
-import time
 import tkinter as tk
-from ctypes import wintypes
+import tkinter.font as tkfont
 
-from ..config import Colors
-from .animation import animate_geometry, parse_geometry
+from ..config import Components, Motion, Primitives
+from .animation import animate_geometry, parse_geometry, tween_color
 from .theme import get_dpi_scale, get_work_area
 
 _log = logging.getLogger("encoding_tool.ui.chrome")
@@ -40,17 +40,8 @@ DWMWCP_ROUND = 2
 HANDLE_ZONE_PX = 6                    # 缩放把手宽度（逻辑像素）
 
 
-def _darken(hex_color: str, factor: float = 0.72) -> str:
-    c = hex_color.lstrip("#")
-    try:
-        r, g, b = int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
-    except (ValueError, IndexError):
-        return hex_color
-    return f"#{int(r * factor):02x}{int(g * factor):02x}{int(b * factor):02x}"
-
-
 class FramelessWindow:
-    """把一个 ``tk.Tk`` 变成 macOS 风格的无边框窗口。"""
+    """把一个 ``tk.Tk`` 变成 Win11 风格的无边框窗口。"""
 
     def __init__(self, root: tk.Tk, *, on_close=None) -> None:
         self.root = root
@@ -64,21 +55,18 @@ class FramelessWindow:
         self._drag_snap: str | None = None
         self._drag_work: tuple[int, int, int, int] | None = None
         self._resize_start_rect: tuple[int, int, int, int, int, int] | None = None
-        self._lights: list[tk.Canvas] = []
-        self._lights_frame: tk.Frame | None = None
-        self._lights_hover = False
-        self._lights_hover_after = None
-        self._inactive = False          # 窗口失焦时红绿灯变灰（macOS 惯例）
-        self._focus_after = None
+        # 缩放节流：拖把手时按 ~12.5fps 应用几何（丢中间帧、尾帧必落位），
+        # 防止每个鼠标移动都触发整窗重排+重绘、把输入队列拖垮（「卡卡的」主因之一）
+        self._resize_last_t = 0.0
+        self._resize_pending: tuple[int, int, int, int] | None = None
+        self._resize_after = None
+        # Win11 标题栏按钮（min / max / close）
+        self._caption_btns: dict[str, dict] = {}
+        self._caption_glyphs: dict[str, str] = {}
+        self._caption_font_family: str | None = None
         self._scale = 1.0
         if IS_WINDOWS and os.environ.get("ENCODING_TOOL_NATIVE_WINDOW") != "1":
             self._enable()
-        # 失焦变灰：FocusOut 后延时确认（点击窗口内控件会先经过 FocusOut）
-        try:
-            root.bind("<FocusIn>", self._schedule_focus_check, add="+")
-            root.bind("<FocusOut>", self._schedule_focus_check, add="+")
-        except Exception:
-            pass
 
     # ── 启用 / Win32 基础 ───────────────────────────────────────
     def _enable(self) -> None:
@@ -171,183 +159,176 @@ class FramelessWindow:
     def px(self, value: float) -> int:
         return max(1, int(round(float(value) * self._scale)))
 
-    # ── 红绿灯按钮 ─────────────────────────────────────────────
-    def traffic_lights(self, parent) -> tk.Frame:
-        """创建 macOS 风格红绿灯按钮组，返回可 ``pack(side=LEFT)`` 的容器。"""
-        size = self.px(12)
-        gap = self.px(8)
-        pad_l = self.px(13)
-        pad_r = self.px(10)
-        frame = tk.Frame(parent, bg=parent.cget("bg"))
-        frame.pack(side=tk.LEFT, padx=(pad_l, pad_r), pady=(self.px(6), 0))
-        frame.pack_propagate(False)
-        frame.configure(width=size * 3 + gap * 2, height=self.px(22))
+    # ── Win11 标题栏按钮（最小化 / 最大化·还原 / 关闭）──────────
+    # 字形来自 Segoe Fluent Icons（Win11）/ Segoe MDL2 Assets（Win10 回退），
+    # 字体光栅化自带灰度抗锯齿，比 canvas 画线干净。
+    _GLYPH_MIN = ""     # ChromeMinimize
+    _GLYPH_MAX = ""     # ChromeMaximize
+    _GLYPH_RESTORE = "" # ChromeRestore
+    _GLYPH_CLOSE = ""   # ChromeClose
+    _GLYPH_FALLBACK = {"min": "—", "max": "☐", "close": "✕"}
 
-        specs = (
-            ("close", Colors.TRAFFIC_CLOSE, Colors.TRAFFIC_CLOSE_RING),
-            ("min", Colors.TRAFFIC_MIN, Colors.TRAFFIC_MIN_RING),
-            ("max", Colors.TRAFFIC_MAX, Colors.TRAFFIC_MAX_RING),
-        )
-        self._lights = []
-        self._lights_frame = frame
-        for kind, fill, ring in specs:
-            c = tk.Canvas(
-                frame, width=size, height=size, bg=frame.cget("bg"),
-                highlightthickness=0, bd=0, cursor="hand2",
-            )
-            c.pack(side=tk.LEFT, padx=(0 if kind == "close" else gap, 0))
-            c._tl_kind = kind          # type: ignore[attr-defined]
-            c._tl_fill = fill          # type: ignore[attr-defined]
-            c._tl_ring = ring          # type: ignore[attr-defined]
-            c._tl_hot = False          # type: ignore[attr-defined]
-            c.bind("<Button-1>", lambda _e, k=kind: self._traffic_click(k))
-            c.bind("<Enter>", lambda _e, k=kind: self._traffic_enter(k))
-            c.bind("<Leave>", lambda _e: self._traffic_schedule_leave())
-            self._lights.append(c)
+    def _resolve_glyph_font(self) -> str | None:
+        """探测可用的系统图标字体；都不可用时返回 None（走 ASCII 兜底）。"""
+        if self._caption_font_family is not None:
+            return self._caption_font_family or None
+        default_w = tkfont.Font().measure(self._GLYPH_MIN)
+        for family in ("Segoe Fluent Icons", "Segoe MDL2 Assets"):
+            try:
+                f = tkfont.Font(family=family, size=Components.CAPTION_GLYPH_PT)
+                w = f.measure(self._GLYPH_MIN)
+                if w > 0 and w != default_w:
+                    self._caption_font_family = family
+                    return family
+            except Exception:
+                continue
+        self._caption_font_family = ""
+        return None
 
-        # 组容器可拖动（按钮之间的空隙）
-        self.make_draggable(frame)
-        self._paint_lights()
-        # 启动后补一次焦点判定：窗口未被激活时按失焦样式显示
-        try:
-            if self._focus_after is not None:
-                self.root.after_cancel(self._focus_after)
-            self._focus_after = self.root.after(80, self._check_focus)
-        except Exception:
-            self._focus_after = None
+    def caption_buttons(self, parent) -> tk.Frame:
+        """创建 Win11 风格标题栏按钮组，返回可 ``pack(side=RIGHT)`` 的容器。
+
+        悬停 / 按下底色按动效令牌平滑过渡（color 150ms / press 100ms），
+        关闭钮悬停整钮变红、字形转白（Windows 11 惯例）。
+        """
+        bg = parent.cget("bg")
+        frame = tk.Frame(parent, bg=bg)
+        frame.pack(side=tk.RIGHT, fill=tk.Y)
+        self._caption_bg_cache = str(bg)
+        family = self._resolve_glyph_font()
+
+        specs = (("min", self._GLYPH_MIN), ("max", self._GLYPH_MAX),
+                 ("close", self._GLYPH_CLOSE))
+        self._caption_btns = {}
+        for kind, glyph in specs:
+            if family is None:
+                glyph = self._GLYPH_FALLBACK[kind]
+            btn = tk.Frame(frame, bg=bg, width=self.px(Components.CAPTION_W),
+                           cursor="hand2")
+            btn.pack(side=tk.LEFT, fill=tk.Y)
+            btn.pack_propagate(False)
+            font = (tkfont.Font(family=family, size=Components.CAPTION_GLYPH_PT)
+                    if family else tkfont.Font(size=Components.CAPTION_GLYPH_PT))
+            lbl = tk.Label(btn, text=glyph, font=font, bg=bg,
+                           fg=Components.CAPTION_GLYPH)
+            lbl.place(relx=0.5, rely=0.5, anchor="center")
+            state = {"hover": False, "pressed": False}
+            self._caption_btns[kind] = {"btn": btn, "lbl": lbl, "state": state,
+                                        "glyph": glyph}
+            for w in (btn, lbl):
+                w.bind("<Enter>", lambda _e, k=kind: self._caption_enter(k))
+                w.bind("<Leave>", lambda _e, k=kind: self._caption_leave(k))
+                w.bind("<Button-1>", lambda _e, k=kind: self._caption_press(k))
+                w.bind("<ButtonRelease-1>",
+                       lambda _e, k=kind: self._caption_release(k))
+        self._sync_caption_glyph()
         return frame
 
-    def _schedule_focus_check(self, _event=None) -> None:
-        if self._focus_after is not None:
-            try:
-                self.root.after_cancel(self._focus_after)
-            except Exception:
-                pass
-        try:
-            self._focus_after = self.root.after(40, self._check_focus)
-        except Exception:
-            self._focus_after = None
+    def _caption_colors(self, kind: str, state: dict) -> tuple[str, str, str]:
+        """返回 (bg, fg)：按 Win11 状态表（默认 / 悬停 / 按下）。"""
+        if kind == "close":
+            if state["pressed"]:
+                return Components.CAPTION_CLOSE_PRESS, Components.CAPTION_GLYPH_ON_RED
+            if state["hover"]:
+                return Components.CAPTION_CLOSE_HOVER, Components.CAPTION_GLYPH_ON_RED
+            return self._caption_base_bg(), Components.CAPTION_GLYPH
+        if state["pressed"]:
+            return Components.CAPTION_PRESS, Components.CAPTION_GLYPH_HOVER
+        if state["hover"]:
+            return Components.CAPTION_HOVER, Components.CAPTION_GLYPH
+        return self._caption_base_bg(), Components.CAPTION_GLYPH
 
-    def _check_focus(self) -> None:
-        self._focus_after = None
-        try:
-            # focus_displayof：本应用内持有焦点的控件；应用失焦时为空
-            focused = self.root.focus_displayof() is not None
-        except Exception:
-            focused = True
-        inactive = not focused
-        if inactive != self._inactive:
-            self._inactive = inactive
-            if inactive:
-                self._lights_hover = False
-            self._paint_lights()
+    def _caption_base_bg(self) -> str:
+        return getattr(self, "_caption_bg_cache", "#FFFFFF")
 
-    def _set_lights_hover(self, hover: bool) -> None:
-        if self._lights_hover == bool(hover):
+    def _caption_tween(self, kind: str, target_bg: str, target_fg: str) -> None:
+        item = self._caption_btns.get(kind)
+        if item is None:
             return
-        self._lights_hover = bool(hover)
-        if not hover:
-            for c in self._lights:
-                c._tl_hot = False      # type: ignore[attr-defined]
-        self._paint_lights()
-
-    def _traffic_enter(self, kind: str) -> None:
-        for c in self._lights:
-            c._tl_hot = getattr(c, "_tl_kind", None) == kind  # type: ignore[attr-defined]
-        self._set_lights_hover(True)
-
-    def _traffic_schedule_leave(self) -> None:
-        """指针可能只是在三个按钮之间移动：延迟用 winfo_containing 判定是否离开整组。"""
-        for c in self._lights:
-            c._tl_hot = False          # type: ignore[attr-defined]
-        if self._lights_hover_after is not None:
-            try:
-                self.root.after_cancel(self._lights_hover_after)
-            except Exception:
-                pass
+        lbl = item["lbl"]
         try:
-            self._lights_hover_after = self.root.after(30, self._check_lights_hover)
+            cur_bg = lbl.cget("bg")
+            cur_fg = lbl.cget("fg")
         except Exception:
-            self._lights_hover_after = None
+            return
+        dur = (Primitives.DUR_PRESS if item["state"]["pressed"]
+               else Primitives.DUR_COLOR)
+        easing = Primitives.EASE_IN_OUT
+        if Motion.enabled():
+            tween_color(self.root, lbl, "bg", cur_bg, target_bg,
+                        duration=dur, easing=easing, attr="_cap_bg")
+            tween_color(self.root, lbl, "fg", cur_fg, target_fg,
+                        duration=dur, easing=easing, attr="_cap_fg")
+        else:
+            lbl.configure(bg=target_bg, fg=target_fg)
 
-    def _check_lights_hover(self) -> None:
-        self._lights_hover_after = None
+    def _caption_enter(self, kind: str) -> None:
+        item = self._caption_btns.get(kind)
+        if item is None:
+            return
+        item["state"]["hover"] = True
+        bg, fg = self._caption_colors(kind, item["state"])
+        self._caption_tween(kind, bg, fg)
+
+    def _caption_leave(self, kind: str) -> None:
+        item = self._caption_btns.get(kind)
+        if item is None:
+            return
+        item["state"]["hover"] = False
+        item["state"]["pressed"] = False
+        bg, fg = self._caption_colors(kind, item["state"])
+        self._caption_tween(kind, bg, fg)
+
+    def _caption_press(self, kind: str) -> None:
+        item = self._caption_btns.get(kind)
+        if item is None:
+            return
+        item["state"]["pressed"] = True
+        bg, fg = self._caption_colors(kind, item["state"])
+        self._caption_tween(kind, bg, fg)
+
+    def _caption_release(self, kind: str) -> None:
+        item = self._caption_btns.get(kind)
+        if item is None:
+            return
+        was_pressed = item["state"]["pressed"]
+        item["state"]["pressed"] = False
+        bg, fg = self._caption_colors(kind, item["state"])
+        self._caption_tween(kind, bg, fg)
+        if not was_pressed:
+            return
+        # 按下后拖到别处松开 = 取消（稳定交互态，不误触发）
         try:
             x, y = self.root.winfo_pointerxy()
             widget = self.root.winfo_containing(x, y)
         except Exception:
             widget = None
-        inside = False
         node = widget
+        inside = False
         while node is not None:
-            if node is self._lights_frame or any(node is c for c in self._lights):
+            if node is item["btn"] or node is item["lbl"]:
                 inside = True
                 break
             node = getattr(node, "master", None)
-        self._set_lights_hover(inside)
+        if inside:
+            self._caption_click(kind)
 
-    def _paint_lights(self) -> None:
-        size = self.px(12)
-        glyph_w = max(1, self.px(1.2))
-        for c in self._lights:
-            try:
-                if not c.winfo_exists():
-                    continue
-                kind = c._tl_kind            # type: ignore[attr-defined]
-                fill = c._tl_fill            # type: ignore[attr-defined]
-                ring = c._tl_ring            # type: ignore[attr-defined]
-                hot = getattr(c, "_tl_hot", False)
-                c.delete("all")
-                if self._inactive:
-                    # 失焦：三盏灯统一变灰、不显示符号（macOS 惯例）
-                    c.create_oval(0, 0, size - 1, size - 1,
-                                  fill="#D9D9DC", outline="#C9C9CD", width=1)
-                    continue
-                paint = _darken(fill, 0.88) if hot else fill
-                c.create_oval(0, 0, size - 1, size - 1,
-                              fill=paint, outline=ring, width=1)
-                show_glyph = hot or self._lights_hover
-                if not show_glyph:
-                    continue
-                glyph = _darken(ring, 0.62)
-                m = size / 2.0
-                arm = size * 0.22
-                if kind == "close":
-                    c.create_line(m - arm, m - arm, m + arm, m + arm,
-                                  fill=glyph, width=glyph_w, capstyle=tk.ROUND)
-                    c.create_line(m - arm, m + arm, m + arm, m - arm,
-                                  fill=glyph, width=glyph_w, capstyle=tk.ROUND)
-                elif kind == "min":
-                    c.create_line(m - arm, m, m + arm, m,
-                                  fill=glyph, width=glyph_w, capstyle=tk.ROUND)
-                else:
-                    if self.maximized:
-                        # 已最大化：向内的双箭头（还原语义）
-                        a = arm * 0.9
-                        c.create_line(m - a, m - a, m + a, m + a,
-                                      fill=glyph, width=glyph_w, capstyle=tk.ROUND)
-                        c.create_line(m + a, m - a, m - a, m + a,
-                                      fill=glyph, width=glyph_w, capstyle=tk.ROUND)
-                        for sx, sy in ((-1, -1), (1, 1)):
-                            c.create_line(
-                                m + sx * a, m + sy * a,
-                                m + sx * a - sx * arm * 0.9, m + sy * a,
-                                fill=glyph, width=glyph_w, capstyle=tk.ROUND,
-                            )
-                            c.create_line(
-                                m + sx * a, m + sy * a,
-                                m + sx * a, m + sy * a - sy * arm * 0.9,
-                                fill=glyph, width=glyph_w, capstyle=tk.ROUND,
-                            )
-                    else:
-                        c.create_line(m - arm, m, m + arm, m,
-                                      fill=glyph, width=glyph_w, capstyle=tk.ROUND)
-                        c.create_line(m, m - arm, m, m + arm,
-                                      fill=glyph, width=glyph_w, capstyle=tk.ROUND)
-            except Exception:
-                continue
+    def _sync_caption_glyph(self) -> None:
+        """最大化 / 还原后切换 + ↔ 双窗格字形。"""
+        item = self._caption_btns.get("max")
+        if item is None:
+            return
+        glyph = self._GLYPH_RESTORE if self.maximized else self._GLYPH_MAX
+        # 失败时缓存的是 ""（不是 None），必须用真值判断，否则回退分支是死代码
+        if not self._caption_font_family:
+            glyph = "▢" if self.maximized else self._GLYPH_FALLBACK["max"]
+        try:
+            if item["lbl"].cget("text") != glyph:
+                item["lbl"].configure(text=glyph)
+        except Exception:
+            pass
 
-    def _traffic_click(self, kind: str) -> None:
+    def _caption_click(self, kind: str) -> None:
         try:
             if kind == "close":
                 self.on_close()
@@ -356,7 +337,7 @@ class FramelessWindow:
             else:
                 self.toggle_maximize()
         except Exception:
-            _log.exception("红绿灯按钮动作失败")
+            _log.exception("标题栏按钮动作失败")
 
     # ── 最小化 / 最大化 / 还原 ──────────────────────────────────
     def minimize(self) -> None:
@@ -390,7 +371,7 @@ class FramelessWindow:
         left, top, right, bottom = get_work_area(self.root)
         target = (right - left, bottom - top, left, top)
         self.maximized = True
-        self._paint_lights()
+        self._sync_caption_glyph()
         animate_geometry(self.root, target, duration=0.14, easing="ease_out")
 
     def restore(self, *, animate: bool = True) -> None:
@@ -398,7 +379,7 @@ class FramelessWindow:
             return
         rect = self._restore_rect
         self.maximized = False
-        self._paint_lights()
+        self._sync_caption_glyph()
         if rect is None or rect[0] <= 0 or rect[1] <= 0:
             left, top, right, bottom = get_work_area(self.root)
             rect = (int((right - left) * 0.86), int((bottom - top) * 0.86),
@@ -465,7 +446,7 @@ class FramelessWindow:
         self.maximized = False
         self._restore_rect = (old_w, old_h, old_x, old_y) if old_w > 0 else None
         self.root.geometry(f"{new_w}x{new_h}+{new_x}+{new_y}")
-        self._paint_lights()
+        self._sync_caption_glyph()
 
     def _drag_move(self, event) -> None:
         if self._drag_origin is None:
@@ -507,21 +488,21 @@ class FramelessWindow:
                 if not self.maximized:
                     self._restore_rect = parse_geometry(self.root.geometry())
                     self.maximized = True
-                    self._paint_lights()
+                    self._sync_caption_glyph()
                     animate_geometry(
                         self.root, (work_w, work_h, left, top),
                         duration=0.12, easing="ease_out",
                     )
             elif snap == "left":
                 self.maximized = False
-                self._paint_lights()
+                self._sync_caption_glyph()
                 animate_geometry(
                     self.root, (work_w // 2, work_h, left, top),
                     duration=0.12, easing="ease_out",
                 )
             elif snap == "right":
                 self.maximized = False
-                self._paint_lights()
+                self._sync_caption_glyph()
                 animate_geometry(
                     self.root, (work_w - work_w // 2, work_h, left + work_w // 2, top),
                     duration=0.12, easing="ease_out",
@@ -597,6 +578,14 @@ class FramelessWindow:
             self.root._geom_tween = None
         self._handle_zone = zone
         self._resize_start_rect = (w, h, x, y, gx, gy)
+        self._resize_last_t = 0.0
+        self._resize_pending = None
+        if self._resize_after is not None:
+            try:
+                self.root.after_cancel(self._resize_after)
+            except Exception:
+                pass
+            self._resize_after = None
 
     def _resize_move(self, event) -> None:
         zone = self._handle_zone
@@ -622,17 +611,67 @@ class FramelessWindow:
         if "n" in zone:
             h = max(min_h, h0 - dy)
             y = y0 + (h0 - h)
+        self._resize_apply_throttled((w, h, x, y))
+
+    def _resize_apply_throttled(self, geom: tuple[int, int, int, int]) -> None:
+        """≤12.5fps 应用缩放几何：帧间隔内的移动只挂起，尾帧由 after 兜底。"""
+        import time as _time
+        self._resize_pending = geom
+        now = _time.monotonic()
+        interval = 0.08
+        remain = interval - (now - self._resize_last_t)
+        if remain <= 0:
+            self._resize_flush()
+            if self._resize_after is not None:
+                try:
+                    self.root.after_cancel(self._resize_after)
+                except Exception:
+                    pass
+                self._resize_after = None
+            return
+        if self._resize_after is None:
+            try:
+                self._resize_after = self.root.after(
+                    max(1, int(remain * 1000)), self._resize_flush_ticked)
+            except Exception:
+                self._resize_after = None
+
+    def _resize_flush_ticked(self) -> None:
+        self._resize_after = None
+        self._resize_flush()
+
+    def _resize_flush(self) -> None:
+        geom = self._resize_pending
+        if geom is None:
+            return
+        self._resize_pending = None
+        import time as _time
+        self._resize_last_t = _time.monotonic()
         try:
-            self.root.geometry(f"{w}x{h}+{x}+{y}")
+            self.root.geometry(f"{geom[0]}x{geom[1]}+{geom[2]}+{geom[3]}")
         except Exception:
             pass
 
     def _resize_end(self, _event=None) -> None:
+        # 松手：立即落位最后一帧（尾帧必须精确，不等节流窗口）
+        if self._resize_after is not None:
+            try:
+                self.root.after_cancel(self._resize_after)
+            except Exception:
+                pass
+            self._resize_after = None
+        self._resize_flush()
         self._handle_zone = None
         self._resize_start_rect = None
 
     # ── 生命周期 ───────────────────────────────────────────────
     def shutdown(self) -> None:
+        if self._resize_after is not None:
+            try:
+                self.root.after_cancel(self._resize_after)
+            except Exception:
+                pass
+            self._resize_after = None
         self.remove_handles()
         for attr in ("_geom_tween",):
             tw = getattr(self.root, attr, None)
@@ -641,15 +680,6 @@ class FramelessWindow:
                     tw.cancel()
                 except Exception:
                     pass
-        # 清掉本窗口调度的 after（焦点判定 / 红绿灯悬停），避免销毁后残响
-        for attr in ("_focus_after", "_lights_hover_after"):
-            aid = getattr(self, attr, None)
-            if aid is not None:
-                try:
-                    self.root.after_cancel(aid)
-                except Exception:
-                    pass
-                setattr(self, attr, None)
         try:
             from .animation import cancel_all
             cancel_all(self.root)

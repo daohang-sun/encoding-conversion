@@ -14,15 +14,19 @@ import time
 import tkinter as tk
 import tkinter.font as tkfont
 from pathlib import Path
-from tkinter import filedialog, ttk
+from tkinter import filedialog
 
 from .. import config
 from ..config import Colors
 from ..core import encodings, probe, report, textio
+from . import debounce
 from . import dialogs
+from . import shapes
+from .scrollbar import ScrollBar
 from .widgets import (
     Card,
     CheckBox,
+    DropDown,
     FlatButton,
     Pill,
     RoundedBox,
@@ -146,6 +150,7 @@ class PreviewPage:
         self._current_anomalies: list[probe.Anomaly] = []
         self._anomaly_index = 0
         self._cand_rows: dict[str, dict] = {}
+        self._cand_pending: set[str] = set()   # Configure 防抖的待画行（页级批量）
         self._susp_shown = False
 
         self._queue: queue.Queue = queue.Queue()
@@ -358,14 +363,13 @@ class PreviewPage:
             cand_head, textvariable=self.cand_title_var, font=theme.fonts["small_bold"],
             fg=Colors.TEXT_MUTED, bg=Colors.BG_CARD,
         ).pack(side=tk.LEFT)
-        self.result_filter_combo = ttk.Combobox(
-            cand_head, textvariable=self.result_filter_var,
+        self.result_filter_combo = DropDown(
+            cand_head, theme, textvariable=self.result_filter_var,
             values=["显示全部", "仅严格成功", "仅异常>0"],
-            state="readonly", width=10, font=theme.fonts["small"],
+            state="readonly", width=10, font_key="small",
+            command=lambda _v: self._rebuild_candidates(preserve=True),
         )
         self.result_filter_combo.pack(side=tk.RIGHT)
-        self.result_filter_combo.bind(
-            "<<ComboboxSelected>>", lambda _e: self._rebuild_candidates(preserve=True))
 
         self.cand_scroll = ScrollFrame(body, theme)
         self.cand_scroll.pack(fill=tk.BOTH, expand=True, padx=px(8),
@@ -489,11 +493,12 @@ class PreviewPage:
             highlightthickness=0, padx=px(8), pady=px(5), spacing1=px(1),
             state=tk.DISABLED,
         )
-        self.preview_vsb = ttk.Scrollbar(
-            pframe, orient=tk.VERTICAL, command=self._yview, style="Work.Vertical.TScrollbar")
-        self.preview_hsb = ttk.Scrollbar(
+        self.preview_vsb = ScrollBar(
+            pframe, orient=tk.VERTICAL, command=self._yview,
+            theme=theme, bg=Colors.FIELD_BG)
+        self.preview_hsb = ScrollBar(
             pframe, orient=tk.HORIZONTAL, command=self.preview_text.xview,
-            style="Work.Horizontal.TScrollbar")
+            theme=theme, bg=Colors.FIELD_BG)
         self.preview_text.configure(
             yscrollcommand=self._on_preview_yscroll,
             xscrollcommand=self.preview_hsb.set,
@@ -512,8 +517,12 @@ class PreviewPage:
         badge = tk.Canvas(w_inner, width=px(56), height=px(56), bg=Colors.FIELD_BG,
                           highlightthickness=0, bd=0)
         badge.pack(pady=(0, px(12)))
-        badge.create_oval(px(2), px(2), px(54), px(54), fill=Colors.BG_CARD,
-                          outline=Colors.BORDER_LIGHT)
+        shapes.aa_clear(badge)
+        shapes.draw_circle(badge, px(28), px(28), px(52),
+                           fill=Colors.BG_CARD, bg=Colors.FIELD_BG)
+        shapes.draw_ring(badge, px(28), px(28), px(54),
+                         thickness=1, fill=Colors.BORDER_LIGHT,
+                         bg=Colors.FIELD_BG)
         draw_icon(badge, "doc", Colors.PRIMARY, px(26), cx=px(28), cy=px(28))
         tk.Label(
             w_inner, text="尚未打开文件", font=theme.fonts["title"],
@@ -743,6 +752,7 @@ class PreviewPage:
     def _show_candidates_placeholder(self, text: str) -> None:
         self.cand_scroll.clear()
         self._cand_rows = {}
+        self._cand_pending = set()
         tk.Label(
             self.cand_scroll.inner, text=text, font=self.theme.fonts["small"],
             fg=Colors.TEXT_MUTED, bg=Colors.BG_CARD, justify=tk.CENTER,
@@ -976,6 +986,7 @@ class PreviewPage:
             self._prefer_codec = None
         self.cand_scroll.clear()
         self._cand_rows = {}
+        self._cand_pending = set()
 
         if not self.results:
             self.cand_title_var.set("全部候选（0 项）")
@@ -1040,10 +1051,41 @@ class PreviewPage:
             "frame": row, "res": res, "badge": badge,
             "selected": False, "hover": False,
         }
-        row.bind("<Configure>", lambda _e=None, c=codec: self._paint_candidate_row(c))
+        row.bind("<Configure>", lambda _e=None, c=codec: self._queue_candidate_paint(c))
         row.bind("<Button-1>", lambda _e=None, c=codec: self._select_codec_by_click(c))
         row.bind("<Enter>", lambda _e=None, c=codec: self._hover_candidate(c, True))
         row.bind("<Leave>", lambda _e=None, c=codec: self._hover_candidate(c, False))
+
+    def _queue_candidate_paint(self, codec: str) -> None:
+        """行 Configure → 页级批量防抖：一次缩放突发每行最多重画一次。
+
+        点击 / 悬停 / 选中等交互路径仍直接调 ``_paint_candidate_row``（同步）。
+        """
+        if codec not in self._cand_rows:
+            return
+        self._cand_pending.add(codec)
+        debounce.debounce(self, "cand_rows", config.Components.DEBOUNCE_PAINT_MS,
+                          self._flush_candidate_paints)
+
+    def _flush_candidate_paints(self) -> None:
+        """防抖到期：对 pending 逐行画一次（行已销毁则跳过，不吞整批）。"""
+        pending = self._cand_pending
+        if not pending:
+            return
+        self._cand_pending = set()
+        for codec in list(pending):
+            refs = self._cand_rows.get(codec)
+            if refs is None:
+                continue                      # 行已随重建销毁
+            try:
+                if not refs["frame"].winfo_exists():
+                    continue
+            except Exception:
+                continue
+            try:
+                self._paint_candidate_row(codec)
+            except Exception:
+                _log.debug("候选行防抖重绘失败: %s", codec, exc_info=True)
 
     def _hover_candidate(self, codec: str, entering: bool) -> None:
         refs = self._cand_rows.get(codec)
@@ -1069,13 +1111,19 @@ class PreviewPage:
         px = self.theme.px
         selected = bool(refs.get("selected"))
         hover = bool(refs.get("hover"))
+        recommended = bool(self.results) and res.codec == self.results[0].codec
+        # 早退：绘制的全部输入（尺寸 / 选中 / 悬停 / 徽标 / 评分）未变则跳过，
+        # 吃掉同尺寸的重复 Configure；键必须覆盖 paint 的每个输入，防漏画。
+        paint_key = (w, h, selected, hover, recommended, res.score)
+        if refs.get("_paint_key") == paint_key:
+            return
         bg = Colors.TREE_SELECT if selected else (
             Colors.BG_SUBTLE if hover else Colors.BG_CARD)
         outline = Colors.BORDER if selected else (
             Colors.BORDER_LIGHT if hover else Colors.BG_CARD)
         try:
             row.set_state_bg(bg)
-            row.delete("all")
+            shapes.aa_clear(row)        # delete + 释放旧背景照片引用
         except Exception:
             return
         draw_round_rect(row, 1, 1, w - 1, h - 1, px(10), fill=bg, outline=outline)
@@ -1089,7 +1137,6 @@ class PreviewPage:
         score_font = self._font_cand_small
         score_text = _fmt_pct(res.score)
         score_w = score_font.measure(score_text)
-        recommended = bool(self.results) and res.codec == self.results[0].codec
         badge_w = 0
         if recommended:
             badge_w = self._font_cand_tiny.measure("推荐") + 2 * px(6)
@@ -1126,6 +1173,7 @@ class PreviewPage:
             fill_c = Colors.TEXT_SECONDARY if selected else Colors.TEXT_FAINT
             draw_round_rect(row, tx1, cy - th / 2.0, min(tx2, tx1 + fill_w),
                             cy + th / 2.0, th / 2.0, fill=fill_c)
+        refs["_paint_key"] = paint_key   # 完整画完才记录，中途失败可重画
 
     def _redraw_candidate_track(self, codec: str) -> None:
         self._paint_candidate_row(codec)
@@ -1734,6 +1782,8 @@ class PreviewPage:
     # ── 关闭 ────────────────────────────────────────────────────
     def on_close(self) -> None:
         self._closed = True
+        debounce.cancel(self, "cand_rows")     # 撤掉挂起的行级防抖
+        self._cand_pending = set()
         if getattr(self, "more_menu", None) is not None:
             try:
                 self.more_menu.hide()

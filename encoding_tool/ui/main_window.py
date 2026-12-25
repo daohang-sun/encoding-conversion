@@ -20,10 +20,12 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from .. import __version__, config
-from ..config import APP_DISPLAY_NAME, Colors
+from ..config import APP_DISPLAY_NAME, Colors, Components, Motion, Primitives
 from ..core import log as core_log, recent
-from . import dialogs, dnd
+from . import debounce, dialogs, dnd
 from . import theme as ui_theme
+from . import shapes
+from .scrollbar import ScrollBar
 from .animation import tween
 from .chrome import FramelessWindow
 from .theme import Theme, apply_app_icon, initial_window_size
@@ -71,10 +73,11 @@ class MainWindow:
         self.root = root
         self._closing = False
         self._log_visible = False
-        self._dpi_check_id = None
         self._meta_after = None
         self._nav_hover = None
-        self._nav_hover_after = None
+        self._nav_layer: tk.Canvas | None = None
+        self._nav_pill_y: float | None = None
+        self._nav_pill_tween = None
         self._dnd = None
         self._recent_menu = None
         self._all_recent_menu = None
@@ -153,6 +156,9 @@ class MainWindow:
         self._status_kind = "idle"
         self._nav_items = {}
         self._nav_hover = None
+        self._nav_layer = None
+        self._nav_pill_y = None
+        self._nav_pill_tween = None
         self.root.title(f"{APP_DISPLAY_NAME} v{__version__}")
         apply_app_icon(self.root)
         self.root.configure(bg=Colors.BG_MAIN)
@@ -413,17 +419,22 @@ class MainWindow:
             else:
                 fg = Colors.TEXT_FAINT
             try:
-                dot.delete("all")
+                shapes.aa_clear(dot)
                 s = px(15)
+                dbg = str(dot.cget("bg"))
                 if is_done:
-                    dot.create_oval(0, 0, s - 1, s - 1, fill=Colors.SUCCESS_BG,
-                                    outline=Colors.SUCCESS)
+                    shapes.draw_circle(dot, s / 2.0, s / 2.0, s,
+                                       fill=Colors.SUCCESS_BG, bg=dbg)
+                    shapes.draw_ring(dot, s / 2.0, s / 2.0, s,
+                                     thickness=1.5, fill=Colors.SUCCESS, bg=dbg)
                     dot.create_line(px(4), px(7.5), px(6.5), px(10), fill=Colors.SUCCESS, width=2)
                     dot.create_line(px(6.5), px(10), px(11), px(4.5), fill=Colors.SUCCESS, width=2)
                 elif is_current:
-                    dot.create_oval(1, 1, s - 2, s - 2, outline=Colors.PRIMARY, width=2)
+                    shapes.draw_ring(dot, s / 2.0, s / 2.0, s,
+                                     thickness=2, fill=Colors.PRIMARY, bg=dbg)
                 else:
-                    dot.create_oval(0, 0, s - 1, s - 1, outline=Colors.BORDER_STRONG, width=1)
+                    shapes.draw_ring(dot, s / 2.0, s / 2.0, s,
+                                     thickness=1, fill=Colors.BORDER_STRONG, bg=dbg)
                 lbl.configure(fg=fg, font=self.theme.fonts["small_bold"] if is_current
                               else self.theme.fonts["small"])
             except Exception:
@@ -568,12 +579,13 @@ class MainWindow:
         try:
             px = self.theme.px
             size = px(24)
-            btn.delete("all")
+            shapes.aa_clear(btn)
             if self._add_menu_open:
                 fill, fg, text = Colors.PRIMARY, "#FFFFFF", "×"
             else:
                 fill, fg, text = Colors.BG_SUBTLE, Colors.TEXT_SECONDARY, "+"
-            btn.create_oval(0, 0, size - 1, size - 1, fill=fill, outline=fill)
+            shapes.draw_circle(btn, size / 2.0, size / 2.0, size,
+                               fill=fill, bg=str(btn.cget("bg")))
             btn.create_text(size / 2, size / 2, text=text, fill=fg,
                             font=self.theme.fonts["body_bold"])
         except Exception:
@@ -848,59 +860,123 @@ class MainWindow:
             w.bind("<Leave>", lambda _e: paint(False))
 
     def _make_nav_item(self, parent, key: str, icon: str, label: str) -> None:
-        theme = self.theme
-        px = theme.px
-        # 单个 Canvas 自绘：圆角高亮 + 图标 + 文字，避免方角高亮块
-        canvas = tk.Canvas(
-            parent, bg=Colors.BG_SIDEBAR, height=px(38), highlightthickness=0,
-            bd=0, cursor="hand2",
-        )
-        canvas.pack(fill=tk.X, padx=px(10), pady=px(2))
-        self._nav_items[key] = {
-            "frame": canvas, "icon_name": icon, "label": label,
-        }
-        canvas.bind("<Configure>", lambda _e, k=key: self._paint_nav_item(k))
-        canvas.bind("<Button-1>", lambda _e, k=key: self._set_active_page(k))
-        canvas.bind("<Enter>", lambda _e, k=key: self._nav_hover_enter(k))
-        canvas.bind("<Leave>", lambda _e, k=key: self._nav_hover_leave(k))
+        """注册导航项到共享画布层（首项时创建层）。
 
-    def _paint_nav_item(self, key: str) -> None:
-        item = self._nav_items.get(key)
-        if not item:
-            return
-        canvas = item["frame"]
-        try:
-            w = int(canvas.winfo_width())
-            h = int(canvas.winfo_height())
-        except Exception:
-            return
-        if w <= 2 or h <= 2:
-            return
+        单层画布才能让选中胶囊在项之间**滑动**（每项独立 Canvas 的背景不透明，
+        胶囊无法跨越边界）；点击 / 悬停按 y 坐标命中测试。
+        """
         theme = self.theme
         px = theme.px
-        active = key == self.active_page
-        hover = (key == self._nav_hover) and not active
-        fill = Colors.PRIMARY_SOFT if active else (
-            Colors.BG_SUBTLE if hover else Colors.BG_SIDEBAR)
-        fg = Colors.PRIMARY_SOFT_FG if active else (
-            Colors.TEXT_PRIMARY if hover else Colors.TEXT_SECONDARY)
-        icon_color = Colors.PRIMARY if active else Colors.TEXT_SECONDARY
+        item_h = px(Components.NAV_ITEM_H)
+        pitch = item_h + px(4)
+        index = len(self._nav_items)
+        y0 = float(index * pitch)
+        self._nav_items[key] = {
+            "frame": None, "icon_name": icon, "label": label,
+            "y0": y0, "y1": y0 + item_h,
+        }
+        if self._nav_layer is None:
+            layer = tk.Canvas(parent, bg=Colors.BG_SIDEBAR, highlightthickness=0,
+                              bd=0, cursor="hand2", height=pitch * 2)
+            layer.pack(fill=tk.X)
+            self._nav_layer = layer
+            layer.bind("<Configure>", lambda _e: self._paint_nav())
+            layer.bind("<Button-1>", self._on_nav_click)
+            layer.bind("<Motion>", self._on_nav_motion)
+            layer.bind("<Leave>", self._on_nav_leave)
         try:
-            canvas.delete("all")
-            if active or hover:
-                draw_round_rect(canvas, 1, 1, w - 1, h - 1, px(10), fill=fill)
-            if active:
-                # 当前页左侧小竖条，作为选中标记
-                draw_round_rect(canvas, 1, h / 2.0 - px(9), px(4), h / 2.0 + px(9),
-                                px(1.5), fill=Colors.PRIMARY)
-            draw_icon(canvas, item["icon_name"], icon_color, px(18), cx=px(18),
-                      cy=h / 2.0)
-            canvas.create_text(
-                px(34), h / 2.0, text=item["label"], anchor="w", fill=fg,
-                font=theme.fonts["body_bold"] if active else theme.fonts["body"],
-            )
+            self._nav_layer.configure(height=int(pitch * len(self._nav_items)))
         except Exception:
             pass
+        for item in self._nav_items.values():
+            item["frame"] = self._nav_layer
+        self._paint_nav()
+
+    def _nav_key_at(self, y: float) -> str | None:
+        for key, item in self._nav_items.items():
+            if item["y0"] <= y < item["y1"]:
+                return key
+        return None
+
+    def _on_nav_click(self, event) -> None:
+        key = self._nav_key_at(event.y)
+        if key is not None:
+            self._set_active_page(key)
+
+    def _on_nav_motion(self, event) -> None:
+        key = self._nav_key_at(event.y)
+        if key != self._nav_hover:
+            self._nav_hover = key
+            self._paint_nav()
+
+    def _on_nav_leave(self, _event=None) -> None:
+        if self._nav_hover is not None:
+            self._nav_hover = None
+            self._paint_nav()
+
+    def _paint_nav(self) -> None:
+        """整层重绘：选中胶囊（可处于滑动中间态）+ 悬停高亮 + 图标文字。"""
+        layer = self._nav_layer
+        if layer is None:
+            return
+        try:
+            w = int(layer.winfo_width())
+        except Exception:
+            return
+        if w <= 4:
+            return
+        theme = self.theme
+        px = theme.px
+        item_h = px(Components.NAV_ITEM_H)
+        shapes.aa_clear(layer)
+
+        # 悬停高亮（非激活项；即时反馈，选中胶囊才是动画主角）
+        hover_key = self._nav_hover
+        if hover_key and hover_key != self.active_page:
+            item = self._nav_items.get(hover_key)
+            if item is not None:
+                shapes.draw_rrect(layer, px(Components.NAV_PILL_PAD),
+                                  item["y0"],
+                                  w - 2 * px(Components.NAV_PILL_PAD), item_h,
+                                  px(Components.NAV_RADIUS),
+                                  fill=Colors.BG_SUBTLE, bg=Colors.BG_SIDEBAR)
+
+        # 选中胶囊（y 可为动画插值中间值）
+        active_item = self._nav_items.get(self.active_page)
+        pill_y = self._nav_pill_y
+        if active_item is not None:
+            if pill_y is None:
+                pill_y = active_item["y0"]
+                self._nav_pill_y = pill_y
+            pill_x = px(Components.NAV_PILL_PAD)
+            pill_w = w - 2 * px(Components.NAV_PILL_PAD)
+            shapes.draw_rrect(layer, pill_x, pill_y, pill_w, item_h,
+                              px(Components.NAV_RADIUS),
+                              fill=Colors.PRIMARY_SOFT, bg=Colors.BG_SIDEBAR)
+            # 左侧选中标记竖条（随胶囊一起滑动）
+            cy = pill_y + item_h / 2.0
+            shapes.draw_rrect(layer, pill_x + px(2), cy - px(9),
+                              px(5), px(18), px(1.5),
+                              fill=Colors.PRIMARY, bg=Colors.PRIMARY_SOFT)
+
+        # 图标 + 文字
+        for key, item in self._nav_items.items():
+            active = key == self.active_page
+            hover = (key == self._nav_hover) and not active
+            cy = (item["y0"] + item["y1"]) / 2.0
+            if active:
+                fg, font = Colors.PRIMARY_SOFT_FG, theme.fonts["body_bold"]
+                icon_color = Colors.PRIMARY
+            elif hover:
+                fg, font = Colors.TEXT_PRIMARY, theme.fonts["body"]
+                icon_color = Colors.TEXT_PRIMARY
+            else:
+                fg, font = Colors.TEXT_SECONDARY, theme.fonts["body"]
+                icon_color = Colors.TEXT_SECONDARY
+            draw_icon(layer, item["icon_name"], icon_color, px(18),
+                      cx=px(28), cy=cy)
+            layer.create_text(px(44), cy, text=item["label"], anchor="w",
+                              fill=fg, font=font)
 
     def _build_sidebar_footer(self, sidebar) -> None:
         theme = self.theme
@@ -1013,8 +1089,9 @@ class MainWindow:
         if dot is not None:
             try:
                 size = self.theme.px(8)
-                dot.delete("all")
-                dot.create_oval(0, 0, size - 1, size - 1, fill=dot_color, outline=dot_color)
+                shapes.aa_clear(dot)
+                shapes.draw_circle(dot, size / 2.0, size / 2.0, size,
+                                   fill=dot_color, bg=str(dot.cget("bg")))
             except Exception:
                 pass
 
@@ -1058,10 +1135,10 @@ class MainWindow:
             highlightthickness=0, wrap=tk.NONE, state=tk.DISABLED,
             padx=px(4), pady=px(2),
         )
-        vsb = ttk.Scrollbar(inner, orient=tk.VERTICAL, command=self.log_text.yview,
-                            style="Work.Vertical.TScrollbar")
-        hsb = ttk.Scrollbar(inner, orient=tk.HORIZONTAL, command=self.log_text.xview,
-                            style="Work.Horizontal.TScrollbar")
+        vsb = ScrollBar(inner, orient=tk.VERTICAL, command=self.log_text.yview,
+                        theme=theme, bg=Colors.FIELD_BG)
+        hsb = ScrollBar(inner, orient=tk.HORIZONTAL, command=self.log_text.xview,
+                        theme=theme, bg=Colors.FIELD_BG)
         self.log_text.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
         self.log_text.grid(row=0, column=0, sticky="nsew")
         vsb.grid(row=0, column=1, sticky="ns")
@@ -1132,47 +1209,43 @@ class MainWindow:
         )
 
     def _style_nav(self) -> None:
-        for key in self._nav_items:
-            self._paint_nav_item(key)
-
-    def _nav_hover_enter(self, key: str) -> None:
-        if self._nav_hover_after is not None:
+        """切换选中：胶囊滑向目标项（可中断，终态显式落位）。"""
+        if self._nav_layer is None:
+            return
+        target = self._nav_items.get(self.active_page)
+        if target is None:
+            self._paint_nav()
+            return
+        target_y = target["y0"]
+        cur = self._nav_pill_y
+        if cur is None or abs(cur - target_y) < 0.5:
+            self._nav_pill_y = target_y
+            self._paint_nav()
+            return
+        if self._nav_pill_tween is not None:
             try:
-                self.root.after_cancel(self._nav_hover_after)
+                self._nav_pill_tween.cancel()
             except Exception:
                 pass
-            self._nav_hover_after = None
-        if self._nav_hover != key:
-            self._nav_hover = key
-            self._style_nav()
+            self._nav_pill_tween = None
+        start = float(cur)
 
-    def _nav_hover_leave(self, key: str) -> None:
-        if self._nav_hover_after is not None:
-            try:
-                self.root.after_cancel(self._nav_hover_after)
-            except Exception:
-                pass
-        self._nav_hover_after = self.root.after(40, self._check_nav_hover)
+        def apply(t: float) -> None:
+            self._nav_pill_y = start + (target_y - start) * t
+            self._paint_nav()
 
-    def _check_nav_hover(self) -> None:
-        self._nav_hover_after = None
-        widget = None
-        try:
-            x, y = self.root.winfo_pointerxy()
-            widget = self.root.winfo_containing(x, y)
-        except Exception:
-            widget = None
-        found = None
-        if widget is not None:
-            wpath = str(widget)
-            for key, item in self._nav_items.items():
-                fpath = str(item["frame"])
-                if wpath == fpath or wpath.startswith(fpath + "."):
-                    found = key
-                    break
-        if found != self._nav_hover:
-            self._nav_hover = found
-            self._style_nav()
+        def done() -> None:
+            self._nav_pill_y = float(target_y)
+            self._nav_pill_tween = None
+            self._paint_nav()
+
+        if Motion.enabled():
+            self._nav_pill_tween = tween(
+                self.root, Primitives.DUR_NAV, apply,
+                easing=Primitives.EASE_OUT, on_done=done,
+            )
+        else:
+            done()
 
     # ── 最近处理（侧栏 + 菜单）──────────────────────────────────
     def _refresh_recent_sidebar(self) -> None:
@@ -1498,11 +1571,12 @@ class MainWindow:
         line = tk.Frame(wrap, bg=Colors.BORDER, height=1, bd=0, highlightthickness=0)
         line.pack(fill=tk.X)
 
-        # macOS 红绿灯（关闭 / 最小化 / 最大化），位于标题栏最左
+        # Win11 标题栏按钮（最小化 / 最大化·还原 / 关闭）——最先 pack RIGHT，
+        # 占据最右缘；其后的键帽 / 提示依次排在其左侧。
         try:
-            self.chrome.traffic_lights(bar)
+            self.chrome.caption_buttons(bar)
         except Exception:
-            _log.exception("创建红绿灯按钮失败")
+            _log.exception("创建标题栏按钮失败")
 
         file_menu = StyledMenu(self.root, self.theme, min_width=250)
         self._recent_menu = file_menu
@@ -1819,18 +1893,15 @@ class MainWindow:
         if event is not None and getattr(event, "widget", None) is not self.root:
             return
         # 缩放期间暂停拖拽消息的 ctypes 回调，避免每条 Windows 消息都跨语言边界。
+        # pause 内部有 _paused 门控，重复调用零成本。
         if self._dnd is not None:
             self._dnd.pause()
-        # 只需一个待处理定时器：反复 after_cancel + after 会增加事件循环开销。
-        if self._dpi_check_id is not None:
-            return
-        try:
-            self._dpi_check_id = self.root.after(260, self._check_dpi_change)
-        except Exception:
-            self._dpi_check_id = None
+        # 260ms DPI 检查改为尾沿式：每次 Configure 都续期，计时从「最后一次」
+        # 起算——原实现从第一次起算，长缩放 >260ms 会中途 resume→再 pause，
+        # 反复 SetWindowLongPtr。尾沿化后整个缩放期间保持暂停，停手 260ms 才恢复。
+        debounce.debounce(self.root, "dpi_check", 260, self._check_dpi_change)
 
     def _check_dpi_change(self) -> None:
-        self._dpi_check_id = None
         if self._closing:
             return
         if self._dnd is not None:
@@ -1892,12 +1963,6 @@ class MainWindow:
             except Exception:
                 pass
             self._meta_after = None
-        if self._nav_hover_after is not None:
-            try:
-                self.root.after_cancel(self._nav_hover_after)
-            except Exception:
-                pass
-            self._nav_hover_after = None
         for page in (self.rename_page, self.preview_page):
             if page is not None:
                 try:
@@ -1937,6 +2002,14 @@ class MainWindow:
         self._log_frame = None
         self.log_text = None
         self._nav_items = {}
+        if self._nav_pill_tween is not None:
+            try:
+                self._nav_pill_tween.cancel()
+            except Exception:
+                pass
+        self._nav_pill_tween = None
+        self._nav_layer = None
+        self._nav_pill_y = None
         self.recent_list = None
         self._recent_all_link = None
         self._sidebar_log_label = None
@@ -2016,7 +2089,8 @@ class MainWindow:
             ):
                 return
         self._closing = True
-        for attr in ("_dpi_check_id", "_meta_after", "_nav_hover_after", "_add_anim_id"):
+        debounce.cancel(self.root, "dpi_check")   # 撤掉挂起的 DPI 尾沿检查
+        for attr in ("_meta_after", "_add_anim_id"):
             aid = getattr(self, attr, None)
             if aid is not None:
                 try:

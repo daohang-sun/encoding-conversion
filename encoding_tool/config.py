@@ -131,87 +131,298 @@ def get_recent_path() -> Path:
     return get_user_dir() / "recent.json"
 
 
-# ── 配色方案 v6（Apple 风格：中性冷灰表面 + 青黛墨绿主色 + 黄铜点缀）──
-class Colors:
-    """集中管理所有颜色，方便统一调换。
+# ══════════════════════════════════════════════════════════════
+# 设计令牌（三层架构：Primitive → Semantic(Colors) → Component）
+# 参考 ui-ux-pro-max skill 的 token 体系：所有原始值集中在 Primitive，
+# Colors 只做语义别名，组件尺寸 / 动效时长走 Motion / Components。
+# ══════════════════════════════════════════════════════════════
 
-    v6 参考 macOS / Apple HIG 的视觉语言重做表面与文字：
-    * 底色由暖宣纸改为 Apple 中性冷灰（#F5F5F7），侧栏再深半档，层次干净；
-    * 文字改用近黑（#1D1D1F）与中性灰阶，去掉暖绿偏色，对比更清晰；
-    * 主色保留青黛墨绿（品牌识别），黄铜仅用于「推荐 / 首选」小面积强调；
-    * 边框全部换冷灰细线，配合圆角与轻阴影，接近 macOS 控制面质感；
-    * 红绿灯窗口按钮、动画引擎所需的颜色常量一并集中在此。
+
+class Primitives:
+    """Layer 1：原始设计值，不带语义（很少改动，是地基）。"""
+
+    # ── 中性色阶（冷灰，Win11 浅色习惯）──
+    WHITE = "#FFFFFF"
+    GRAY_50 = "#FAFAFB"
+    GRAY_100 = "#F5F5F7"
+    GRAY_200 = "#ECECEE"
+    GRAY_300 = "#E3E3E6"
+    GRAY_350 = "#EDEDF0"
+    GRAY_400 = "#D1D1D6"
+    GRAY_450 = "#E5E5E5"           # Win11 标题栏按钮悬停
+    GRAY_475 = "#D9D9D9"           # 标题栏按钮按下
+    GRAY_500 = "#AEAEB2"
+    GRAY_550 = "#C9C9CE"           # 滚动条滑块默认
+    GRAY_575 = "#A6A6AC"           # 滚动条滑块悬停
+    GRAY_600 = "#86868B"
+    GRAY_650 = "#8A8A90"           # 滚动条滑块拖动
+    GRAY_700 = "#6E6E73"
+    GRAY_800 = "#333336"
+    GRAY_900 = "#1D1D1F"
+    GRAY_950 = "#000000"
+
+    # ── 品牌绿阶（青黛墨绿）──
+    GREEN_50 = "#E7F1EC"
+    GREEN_100 = "#E9F4EE"
+    GREEN_200 = "#C3DCCF"
+    GREEN_300 = "#C2DFD0"
+    GREEN_600 = "#236152"
+    GREEN_650 = "#2A7256"
+    GREEN_700 = "#1A4A3F"
+    GREEN_750 = "#1C5143"
+    GREEN_800 = "#1C3B33"
+    GREEN_850 = "#245448"
+
+    # ── 语义强调色 ──
+    RED_500 = "#C42B1C"            # Win11 关闭按钮悬停
+    RED_600 = "#B22A1A"            # 关闭按下
+    RED_700 = "#A63E3A"
+    RED_50 = "#FBEDEA"
+    RED_100 = "#EDC8C4"
+    AMBER_50 = "#FBF4E4"
+    AMBER_100 = "#EDD9AE"
+    AMBER_700 = "#93661F"
+    GOLD_500 = "#B0854A"
+    GOLD_300 = "#E2BF7E"
+    GOLD_50 = "#F8F1E3"
+    GOLD_100 = "#EBDAB9"
+    GREEN_OK_50 = "#E9F4EE"
+    GREEN_OK_600 = "#2A7256"
+
+    # ── 间距（4px 基准节奏）──
+    SPACE_1 = 4
+    SPACE_2 = 8
+    SPACE_3 = 12
+    SPACE_4 = 16
+    SPACE_5 = 20
+    SPACE_6 = 24
+    SPACE_8 = 32
+    SPACE_10 = 40
+    SPACE_12 = 48
+
+    # ── 圆角 ──
+    RADIUS_SM = 6
+    RADIUS_MD = 10
+    RADIUS_LG = 14
+    RADIUS_XL = 18
+    RADIUS_FULL = 999
+
+    # ── 字号（pt，与 get_font_specs 对齐）──
+    FONT_XS = 8
+    FONT_SM = 9
+    FONT_BASE = 10
+    FONT_LG = 11
+    FONT_XL = 13
+    FONT_2XL = 17
+
+    # ── 图标尺寸（逻辑 px）与描边 ──
+    ICON_SM = 14
+    ICON_MD = 18
+    ICON_LG = 24
+    STROKE_THIN = 1.4
+    STROKE_DEFAULT = 1.6
+    STROKE_THICK = 2.0
+
+    # ── 动效时长（秒）：按距离 / 复杂度分档，不搞一刀切 ──
+    DUR_PRESS = 0.10               # 按下反馈（<100ms，Apple HIG）
+    DUR_COLOR = 0.15               # 颜色 / 背景过渡
+    DUR_OPACITY = 0.15             # 透明度过渡
+    DUR_TRANSFORM = 0.20           # 位移 / 形变
+    DUR_ENTER = 0.22               # 入场
+    DUR_EXIT = 0.14                # 退场（≈ 入场 65%，退比进快）
+    DUR_PAGE = 0.17                # 页面切换
+    DUR_GEOM = 0.14                # 窗口几何
+    DUR_SEGMENT = 0.20             # 分段滑块
+    DUR_NAV = 0.18                 # 导航胶囊滑动
+
+    # ── 缓动（animation.EASINGS 的键）──
+    EASE_OUT = "ease_out"
+    EASE_IN_OUT = "ease_in_out"
+    EASE_BACK = "ease_out_back"
+    EASE_LINEAR = "linear"
+
+
+class Motion:
+    """动效开关：尊重系统「动画效果」设置与环境变量覆盖。"""
+
+    _spi_cache: bool | None = None
+
+    @classmethod
+    def enabled(cls) -> bool:
+        """False 时所有补间直接跳到终态（减少动态效果）。"""
+        import os
+        env = os.environ.get("ENCODING_TOOL_REDUCE_MOTION", "")
+        if env in ("1", "true", "yes"):
+            return False
+        if env in ("0", "false", "no"):
+            return True
+        if cls._spi_cache is None:
+            cls._spi_cache = cls._query_system()
+        return cls._spi_cache
+
+    @staticmethod
+    def _query_system() -> bool:
+        """SPI_GETCLIENTAREAANIMATION：系统关闭动画时返回 False。"""
+        if sys.platform != "win32":
+            return True
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            state = wintypes.BOOL()
+            ok = ctypes.windll.user32.SystemParametersInfoW(
+                0x1042, 0, ctypes.byref(state), 0,  # SPI_GETCLIENTAREAANIMATION
+            )
+            if not ok:
+                return True
+            return bool(state.value)
+        except Exception:
+            return True
+
+    @classmethod
+    def reset_cache(cls) -> None:
+        cls._spi_cache = None
+
+
+class Components:
+    """Layer 3：组件级令牌（引用 Primitive / Semantic）。"""
+
+    # 按钮
+    BUTTON_H_SM = 28
+    BUTTON_H_MD = 34
+    BUTTON_H_LG = 40
+    BUTTON_RADIUS = Primitives.RADIUS_FULL
+    BUTTON_PAD_X = 14
+    BUTTON_PAD_Y = 6
+
+    # Win11 风格标题栏按钮
+    CAPTION_W = 46
+    CAPTION_GLYPH_PT = 10
+    CAPTION_HOVER = Primitives.GRAY_450
+    CAPTION_PRESS = Primitives.GRAY_475
+    CAPTION_CLOSE_HOVER = Primitives.RED_500
+    CAPTION_CLOSE_PRESS = Primitives.RED_600
+    CAPTION_GLYPH = Primitives.GRAY_900
+    CAPTION_GLYPH_HOVER = Primitives.GRAY_950
+    CAPTION_GLYPH_ON_RED = Primitives.WHITE
+    CAPTION_TITLEBAR_H = 34
+
+    # 滚动条（Win11 细圆角滑块，无箭头）
+    SCROLLBAR_HIT = 14             # 命中区宽度（视觉更细）
+    SCROLLBAR_THUMB_W = 8
+    SCROLLBAR_THUMB_MIN = 36
+    SCROLLBAR_THUMB = Primitives.GRAY_550
+    SCROLLBAR_THUMB_HOVER = Primitives.GRAY_575
+    SCROLLBAR_THUMB_DRAG = Primitives.GRAY_650
+    SCROLLBAR_FADE_IDLE = 1.2      # 滚动停止后多久淡出（秒）
+    SCROLLBAR_THUMB_SNAP = 4       # 滑块几何取桶（像素）：缩放期压 AA 缓存键多样性
+    SCROLLBAR_FADE_LEVELS = 16     # 淡入淡出可见度量化级数（round(t*N)/N）
+
+    # 侧栏导航
+    NAV_ITEM_H = 38
+    NAV_RADIUS = Primitives.RADIUS_MD
+    NAV_PILL_PAD = 10              # 胶囊左右缩进
+
+    # 分段控件
+    SEGMENT_H = 34
+    SEGMENT_RADIUS = Primitives.RADIUS_FULL
+    SEGMENT_PAD = 4
+
+    # 卡片 / 输入
+    CARD_RADIUS = Primitives.RADIUS_LG
+    CARD_PAD = Primitives.SPACE_4
+    INPUT_H = 34
+
+    # 下拉选择器（DropDown 字段 + 自绘弹层）
+    DROPDOWN_RADIUS = Primitives.RADIUS_SM
+    DROPDOWN_PAD_X = 10             # 字段内文字左留白
+    DROPDOWN_ICON = Primitives.ICON_SM   # 右侧 chevron 图标区
+    DROPDOWN_POPUP_SCREEN_RATIO = 0.55   # 弹层限高：屏幕可用高比例
+    DROPDOWN_POPUP_MAX_ROWS = 12         # 弹层限高：最多可见行数
+
+    # 焦点环（2px + 2px 偏移，主色）
+    FOCUS_RING_WIDTH = 2
+    FOCUS_RING_OFFSET = 2
+    FOCUS_RING = Primitives.GREEN_600
+
+    # 缩放 / 高频重绘的尾沿防抖（毫秒）。
+    # 仅允许用于「纯绘制类」Configure 处理器；布局 / 状态同步类 handler
+    # 必须保持同步，禁止引用本令牌（否则内容宽度、断点状态会滞后失同步）。
+    DEBOUNCE_PAINT_MS = 40
+
+    # 禁用
+    OPACITY_DISABLED = 0.5
+
+
+# ── 配色方案 v7 语义层（Win11 控件习惯 + 冷灰表面 + 墨绿品牌）──
+class Colors:
+    """Layer 2：语义颜色 —— 主体是 Primitive 的别名，改主题主要动两处。
+
+    命名遵循 --{category}-{item}-{state}：组件要颜色一律取这里，页面不散落
+    硬编码 hex。绝大多数条目是 Primitive 别名；ANOMALY_* / JUMP_LINE 等
+    文本高亮语义色与个别状态色暂为独立值（未纳入 Primitive 色阶）。
     """
 
-    # 表面（Apple 中性冷灰）
-    BG_MAIN = "#F5F5F7"
-    BG_CARD = "#FFFFFF"
-    BG_SIDEBAR = "#ECECEE"
-    BG_SUBTLE = "#F5F5F7"
+    # 表面
+    BG_MAIN = Primitives.GRAY_100
+    BG_CARD = Primitives.WHITE
+    BG_SIDEBAR = Primitives.GRAY_200
+    BG_SUBTLE = Primitives.GRAY_100
     BG_HOVER = "#E8E8ED"
-    BG_HEADER = "#1C3B33"          # 深墨绿：推荐面板等深色面
-    FG_HEADER = "#F7F7F8"          # 深色面上的文字（中性白）
+    BG_HEADER = Primitives.GREEN_800  # 深墨绿：推荐面板等深色面
+    FG_HEADER = "#F7F7F8"             # 深色面上的文字（中性白）
     HEADER_SUB = "#A7B5AF"
-    TAB_BG = "#ECECEE"
+    TAB_BG = Primitives.GRAY_200
     TAB_HOVER = "#E2E2E5"
     INFO_BG = "#EDF3EF"
-    FIELD_BG = "#F5F5F7"           # 输入框 / 分段控件轨道底色
-    SHADOW = "#E4E4E8"             # 卡片底部微阴影
+    FIELD_BG = Primitives.GRAY_100    # 输入框 / 分段控件轨道底色
+    SHADOW = "#E4E4E8"                # 卡片底部微阴影
 
-    # 边框（冷灰细线）
-    BORDER = "#E3E3E6"
-    BORDER_LIGHT = "#EDEDF0"
-    BORDER_STRONG = "#D1D1D6"
+    # 边框
+    BORDER = Primitives.GRAY_300
+    BORDER_LIGHT = Primitives.GRAY_350
+    BORDER_STRONG = Primitives.GRAY_400
 
-    # 文字（Apple 近黑 / 中性灰阶）
-    TEXT_STRONG = "#1D1D1F"
-    TEXT_PRIMARY = "#333336"
-    TEXT_SECONDARY = "#6E6E73"
-    TEXT_MUTED = "#86868B"
-    TEXT_FAINT = "#AEAEB2"
+    # 文字
+    TEXT_STRONG = Primitives.GRAY_900
+    TEXT_PRIMARY = Primitives.GRAY_800
+    TEXT_SECONDARY = Primitives.GRAY_700
+    TEXT_MUTED = Primitives.GRAY_600
+    TEXT_FAINT = Primitives.GRAY_500
 
     # 主色（青黛墨绿，品牌识别色）
-    PRIMARY = "#236152"
-    PRIMARY_HOVER = "#1A4A3F"
-    PRIMARY_SOFT = "#E7F1EC"
-    PRIMARY_SOFT_FG = "#1C5143"
-    PRIMARY_SOFT_BORDER = "#C3DCCF"
-    ACCENT = "#236152"
-    ACCENT_HOVER = "#1A4A3F"
+    PRIMARY = Primitives.GREEN_600
+    PRIMARY_HOVER = Primitives.GREEN_700
+    PRIMARY_SOFT = Primitives.GREEN_50
+    PRIMARY_SOFT_FG = Primitives.GREEN_750
+    PRIMARY_SOFT_BORDER = Primitives.GREEN_200
+    ACCENT = Primitives.GREEN_600
+    ACCENT_HOVER = Primitives.GREEN_700
 
     # 黄铜点缀（推荐 / 首选小面积强调）
-    GOLD = "#B0854A"
-    GOLD_BRIGHT = "#E2BF7E"
-    GOLD_SOFT = "#F8F1E3"
-    GOLD_BORDER = "#EBDAB9"
+    GOLD = Primitives.GOLD_500
+    GOLD_BRIGHT = Primitives.GOLD_300
+    GOLD_SOFT = Primitives.GOLD_50
+    GOLD_BORDER = Primitives.GOLD_100
 
-    # 语义色（对齐 Apple 系统色的辨识度，文本场景加深保证对比度）
-    SUCCESS = "#2A7256"
-    SUCCESS_BG = "#E9F4EE"
-    SUCCESS_BORDER = "#C2DFD0"
-    WARNING = "#93661F"
-    WARNING_BG = "#FBF4E4"
-    WARNING_BORDER = "#EDD9AE"
-    DANGER = "#A63E3A"
-    DANGER_BG = "#FBEDEA"
-    DANGER_BORDER = "#EDC8C4"
+    # 语义色
+    SUCCESS = Primitives.GREEN_OK_600
+    SUCCESS_BG = Primitives.GREEN_OK_50
+    SUCCESS_BORDER = Primitives.GREEN_300
+    WARNING = Primitives.AMBER_700
+    WARNING_BG = Primitives.AMBER_50
+    WARNING_BORDER = Primitives.AMBER_100
+    DANGER = Primitives.RED_700
+    DANGER_BG = Primitives.RED_50
+    DANGER_BORDER = Primitives.RED_100
 
     # 控件状态
     DISABLED_BG = "#ECECEF"
-    DISABLED_FG = "#AEAEB2"
-    TREE_STRIPE = "#FAFAFB"
-    # 行焦点高亮用中性冷灰：与「推荐 / 当前选中的编码方案」的墨绿彻底分开，
-    # 避免把「点了这一行」误读成「这一行已被选中执行」。
+    DISABLED_FG = Primitives.GRAY_500
+    TREE_STRIPE = Primitives.GRAY_50
+    # 行焦点高亮用中性冷灰：与「推荐 / 当前选中的编码方案」的墨绿彻底分开。
     TREE_SELECT = "#E5E5EA"
-    TREE_HEADING_BG = "#FFFFFF"
-
-    # 窗口红绿灯（macOS 标准色值；ring 为描边色）
-    TRAFFIC_CLOSE = "#FF5F57"
-    TRAFFIC_CLOSE_RING = "#E0443E"
-    TRAFFIC_MIN = "#FEBC2E"
-    TRAFFIC_MIN_RING = "#DEA123"
-    TRAFFIC_MAX = "#28C840"
-    TRAFFIC_MAX_RING = "#1AAB29"
+    TREE_HEADING_BG = Primitives.WHITE
 
     # 文本异常高亮（预览区）
     ANOMALY_REPLACEMENT = "#D64545"

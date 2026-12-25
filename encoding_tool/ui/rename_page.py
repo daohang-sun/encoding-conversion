@@ -18,9 +18,9 @@ import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import filedialog, ttk
+from tkinter import filedialog
 
-from ..config import DIALOG_ENCODINGS, Colors
+from ..config import DIALOG_ENCODINGS, Colors, Components
 from ..core import renamer, schemes
 from ..core.encodings import display_name, normalize
 from ..core.workbench import (
@@ -31,10 +31,13 @@ from ..core.workbench import (
     Row,
     WorkbenchState,
 )
+from . import debounce
 from . import dialogs
+from . import shapes
 from .widgets import (
     Card,
     CheckBox,
+    DropDown,
     FlatButton,
     Pill,
     RoundedBox,
@@ -150,6 +153,7 @@ class RenamePage:
 
         self._schemes: list[schemes.Scheme] = []
         self._scheme_rows: list[dict] = []
+        self._scheme_pending: set[int] = set()   # Configure 防抖的待画行下标
         self._manual_encoding = False
         # 方案识别在后台线程执行（大目录 / 慢盘不阻塞 UI）
         self._scheme_queue: queue.Queue = queue.Queue()
@@ -307,7 +311,7 @@ class RenamePage:
             highlightthickness=0, bd=0, width=px(80),
         )
         self.rec_meter.pack(fill=tk.X, pady=(px(16), 0))
-        self.rec_meter.bind("<Configure>", lambda _e: self._paint_rec_meter())
+        self.rec_meter.bind("<Configure>", lambda _e: self._queue_rec_meter())
         tk.Label(
             self.rec_inner, text="按文件名结构自动打分，点选右侧方案可切换",
             font=theme.fonts["small"], fg="#93A9A1", bg=Colors.BG_HEADER,
@@ -526,11 +530,16 @@ class RenamePage:
             return
         # 提示文字换行宽度只跟当前宽度走，不应被「窄/宽模式切换」拦掉，
         # 否则窗口从极小尺寸恢复后提示会被锁在过窄的换行宽度上。
-        try:
-            self.hint_label.configure(
-                wraplength=max(self.theme.px(220), event.width - self.theme.px(110)))
-        except Exception:
-            pass
+        # 8px 变化阈值（对齐 header/footer 的 12px 写法）：缩放期长文本
+        # 不再每 1px 触发一次 Tcl 重排。
+        wrap = max(self.theme.px(220), event.width - self.theme.px(110))
+        if abs(wrap - getattr(self, "_hint_wrap", 0)) >= self.theme.px(8):
+            self._hint_wrap = wrap
+            try:
+                self.hint_label.configure(wraplength=wrap)
+            except Exception:
+                pass
+        # 窄 / 宽断点重建必须同步：状态与可见布局不能滞后于宽度
         narrow = max(1, event.width) < self.theme.px(860)
         if narrow == self._narrow:
             return
@@ -644,6 +653,7 @@ class RenamePage:
         for child in self.cand_list.winfo_children():
             child.destroy()
         self._scheme_rows = []
+        self._scheme_pending = set()
         if not self._schemes:
             self.scheme_content.pack_forget()
             self.scheme_placeholder.pack(fill=tk.X, pady=px(8))
@@ -675,7 +685,7 @@ class RenamePage:
             row.bind("<Button-1>", lambda _e, i=index: self._select_scheme(i))
             row.bind("<Enter>", lambda _e, i=index: self._hover_scheme_row(i, True))
             row.bind("<Leave>", lambda _e, i=index: self._hover_scheme_row(i, False))
-            row.bind("<Configure>", lambda _e, i=index: self._paint_scheme_row(i))
+            row.bind("<Configure>", lambda _e, i=index: self._queue_scheme_paint(i))
             self._scheme_rows.append({
                 "canvas": row, "scheme": scheme, "selected": selected, "hover": False,
             })
@@ -710,6 +720,36 @@ class RenamePage:
                 item["hover"] = hover
                 self._paint_scheme_row(index)
 
+    def _queue_scheme_paint(self, index: int) -> None:
+        """行 Configure → 页级批量防抖：一次缩放突发每行最多重画一次。
+
+        点击 / 悬停 / 选中等交互路径仍直接调 ``_paint_scheme_row``（同步）。
+        """
+        if not (0 <= index < len(self._scheme_rows)):
+            return
+        self._scheme_pending.add(index)
+        debounce.debounce(self, "scheme_rows", Components.DEBOUNCE_PAINT_MS,
+                          self._flush_scheme_paints)
+
+    def _flush_scheme_paints(self) -> None:
+        """防抖到期：对 pending 逐行画一次（行已重建 / 销毁则跳过）。"""
+        pending = self._scheme_pending
+        if not pending:
+            return
+        self._scheme_pending = set()
+        for index in list(pending):
+            if not (0 <= index < len(self._scheme_rows)):
+                continue                      # 行列表已重建，下标失效
+            try:
+                if not self._scheme_rows[index]["canvas"].winfo_exists():
+                    continue
+            except Exception:
+                continue
+            try:
+                self._paint_scheme_row(index)
+            except Exception:
+                _log.debug("方案行防抖重绘失败: %s", index, exc_info=True)
+
     def _paint_scheme_row(self, index: int) -> None:
         if not (0 <= index < len(self._scheme_rows)):
             return
@@ -726,25 +766,35 @@ class RenamePage:
         h = px(44)
         selected = bool(item["selected"])
         hover = bool(item["hover"])
-        canvas.delete("all")
+        # 早退：绘制的全部输入（宽度 / 选中 / 悬停 / 评分）未变则跳过整块重绘；
+        # 行高、方案名、样例、徽标均为行内常量，键只需覆盖会变的输入。
+        paint_key = (w, selected, hover, scheme.score)
+        if item.get("_paint_key") == paint_key:
+            return
+        row_bg = (Colors.PRIMARY_SOFT if selected
+                  else Colors.BG_SUBTLE if hover else Colors.BG_CARD)
+        shapes.aa_clear(canvas)
         if selected:
-            draw_round_rect(canvas, 1, 1, w - 1, h - 2, px(11), fill=Colors.PRIMARY_SOFT)
+            shapes.draw_rrect(canvas, 1, 1, w - 1, h - 2, px(11),
+                              fill=Colors.PRIMARY_SOFT, bg=Colors.BG_CARD)
         elif hover:
-            draw_round_rect(canvas, 1, 1, w - 1, h - 2, px(11), fill=Colors.BG_SUBTLE)
+            shapes.draw_rrect(canvas, 1, 1, w - 1, h - 2, px(11),
+                              fill=Colors.BG_SUBTLE, bg=Colors.BG_CARD)
 
-        # 单选指示圆点
+        # 单选指示圆点（超采样抗锯齿）
         cy = h / 2.0
         cx = px(16)
         rr = px(5)
         if selected:
-            canvas.create_oval(cx - rr, cy - rr, cx + rr, cy + rr,
-                               outline=Colors.PRIMARY, width=max(1, px(2)))
+            shapes.draw_ring(canvas, cx, cy, rr * 2,
+                             thickness=max(1.0, px(2)), fill=Colors.PRIMARY,
+                             bg=row_bg)
             r2 = px(2.4)
-            canvas.create_oval(cx - r2, cy - r2, cx + r2, cy + r2,
-                               fill=Colors.PRIMARY, outline=Colors.PRIMARY)
+            shapes.draw_circle(canvas, cx, cy, r2 * 2,
+                               fill=Colors.PRIMARY, bg=row_bg)
         else:
-            canvas.create_oval(cx - rr, cy - rr, cx + rr, cy + rr,
-                               outline=Colors.BORDER_STRONG, width=1)
+            shapes.draw_ring(canvas, cx, cy, rr * 2,
+                             thickness=1, fill=Colors.BORDER_STRONG, bg=row_bg)
 
         # 右侧：评分条 + 分值
         score_w = self._font_scheme.measure("100.0") + px(2)
@@ -783,6 +833,12 @@ class RenamePage:
             x_text, cy + px(9), text=sample, font=self._font_scheme,
             fill=Colors.TEXT_SECONDARY if selected else Colors.TEXT_MUTED, anchor="w",
         )
+        item["_paint_key"] = paint_key      # 完整画完才记录，中途失败可重画
+
+    def _queue_rec_meter(self) -> None:
+        """推荐置信度条的 Configure → 40ms 尾沿防抖（纯绘制）。"""
+        debounce.debounce(self, "rec_meter", Components.DEBOUNCE_PAINT_MS,
+                          self._paint_rec_meter)
 
     def _paint_rec_meter(self) -> None:
         try:
@@ -794,12 +850,17 @@ class RenamePage:
         h = px(6)
         if w <= 2:
             return
+        # 早退：宽度与置信度未变则跳过（height 固定 px(6)，非输入）
+        meter_key = (w, float(self._rec_score))
+        if getattr(self, "_rec_meter_key", None) == meter_key:
+            return
         canvas.delete("all")
         draw_round_rect(canvas, 0, 0, w, h, h / 2.0, fill="#33544B")
         ratio = max(0.0, min(1.0, float(self._rec_score) / 100.0))
         if ratio > 0:
             fw = max(h, w * ratio)
             draw_round_rect(canvas, 0, 0, fw, h, h / 2.0, fill=Colors.GOLD_BRIGHT)
+        self._rec_meter_key = meter_key
 
     def _paint_scheme_bars(self) -> None:
         self._paint_rec_meter()
@@ -870,8 +931,9 @@ class RenamePage:
 
         tk.Label(body, text="源编码", font=theme.fonts["small"], fg=Colors.TEXT_SECONDARY,
                  bg=Colors.BG_CARD).grid(row=2, column=0, sticky="e", padx=(0, px(6)))
-        src_box = ttk.Combobox(body, textvariable=src_var, values=DIALOG_ENCODINGS,
-                               width=14, state="readonly", font=theme.fonts["body"])
+        src_box = DropDown(body, theme, textvariable=src_var,
+                           values=DIALOG_ENCODINGS, width=14,
+                           state="readonly", font_key="body")
         src_box.grid(row=2, column=1, sticky="w")
 
         def swap() -> None:
@@ -885,22 +947,23 @@ class RenamePage:
         tk.Label(body, text="目标编码", font=theme.fonts["small"], fg=Colors.TEXT_SECONDARY,
                  bg=Colors.BG_CARD).grid(row=3, column=0, sticky="e", padx=(0, px(6)),
                                          pady=(px(8), 0))
-        dst_box = ttk.Combobox(body, textvariable=dst_var, values=DIALOG_ENCODINGS,
-                               width=14, state="readonly", font=theme.fonts["body"])
+        dst_box = DropDown(body, theme, textvariable=dst_var,
+                           values=DIALOG_ENCODINGS, width=14,
+                           state="readonly", font_key="body")
         dst_box.grid(row=3, column=1, sticky="w", pady=(px(8), 0))
 
-        preset = ttk.Combobox(body, textvariable=preset_var, values=[_PRESET_NONE] + list(_PRESETS),
-                              width=20, state="readonly", font=theme.fonts["small"])
-        preset.grid(row=4, column=0, columnspan=3, sticky="w", pady=(px(12), 0))
-
-        def on_preset(_event=None) -> None:
+        def on_preset(_value=None) -> None:
             pair = _PRESETS.get(preset_var.get())
             if pair:
                 src_var.set(pair[0])
                 dst_var.set(pair[1])
             preset_var.set(_PRESET_NONE)
 
-        preset.bind("<<ComboboxSelected>>", on_preset)
+        preset = DropDown(body, theme, textvariable=preset_var,
+                          values=[_PRESET_NONE] + list(_PRESETS),
+                          width=20, state="readonly", font_key="small",
+                          command=on_preset)
+        preset.grid(row=4, column=0, columnspan=3, sticky="w", pady=(px(12), 0))
 
         actions = tk.Frame(body, bg=Colors.BG_CARD)
         actions.grid(row=5, column=0, columnspan=3, sticky="e", pady=(px(16), 0))
@@ -1975,6 +2038,9 @@ class RenamePage:
     # ── 关闭 ────────────────────────────────────────────────────
     def on_close(self) -> None:
         self._closed = True
+        debounce.cancel(self, "scheme_rows")   # 撤掉挂起的行级防抖
+        debounce.cancel(self, "rec_meter")
+        self._scheme_pending = set()
         try:
             self._cancel_event.set()
         except Exception:

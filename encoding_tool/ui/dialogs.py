@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import os
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
 
 from ..config import CANDIDATE_ENCODINGS, Colors
 from .animation import fade_in_window
+from .scrollbar import ScrollBar
 from ..core.encodings import normalize
-from .widgets import CheckBox, FlatButton, RoundedBox
+from .widgets import CheckBox, DropDown, FlatButton, RoundedBox
 
 _BOM_CODECS = {"utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32"}
 
@@ -70,10 +71,10 @@ def show_text_dialog(parent, theme, title: str, message: str, details: str = "",
             highlightthickness=0,
             wrap=tk.NONE,
         )
-        vsb = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=text.yview,
-                            style="Work.Vertical.TScrollbar")
-        hsb = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=text.xview,
-                            style="Work.Horizontal.TScrollbar")
+        vsb = ScrollBar(frame, orient=tk.VERTICAL, command=text.yview,
+                        theme=theme, bg=Colors.FIELD_BG)
+        hsb = ScrollBar(frame, orient=tk.HORIZONTAL, command=text.xview,
+                        theme=theme, bg=Colors.FIELD_BG)
         text.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
         text.grid(row=0, column=0, sticky="nsew")
         vsb.grid(row=0, column=1, sticky="ns")
@@ -185,16 +186,18 @@ def ask_save_options(parent, theme, default_path: str, default_codec: str = "utf
     ).grid(row=0, column=2, padx=(theme.px(6), 0), pady=theme.px(5))
 
     row_label("目标编码", 1)
-    codec_combo = ttk.Combobox(
-        body, textvariable=codec_var, values=CANDIDATE_ENCODINGS,
-        state="readonly", width=24, font=theme.fonts["body"],
+    codec_combo = DropDown(
+        body, theme, textvariable=codec_var, values=CANDIDATE_ENCODINGS,
+        state="readonly", width=24, font_key="body",
+        command=lambda _v: sync_bom_state(),
     )
     codec_combo.grid(row=1, column=1, sticky="w", pady=theme.px(5))
 
     row_label("换行策略", 2)
-    nl_combo = ttk.Combobox(
-        body, textvariable=newline_label, values=["保持原样", "LF", "CRLF"],
-        state="readonly", width=24, font=theme.fonts["body"],
+    nl_combo = DropDown(
+        body, theme, textvariable=newline_label,
+        values=["保持原样", "LF", "CRLF"],
+        state="readonly", width=24, font_key="body",
     )
     nl_combo.grid(row=2, column=1, sticky="w", pady=theme.px(5))
 
@@ -231,7 +234,6 @@ def ask_save_options(parent, theme, default_path: str, default_codec: str = "utf
             bom_cb.configure(state=tk.DISABLED)
             bom_note_var.set(f"{codec} 不支持 BOM，写文件时不会添加 BOM")
 
-    codec_combo.bind("<<ComboboxSelected>>", sync_bom_state)
     sync_bom_state()
 
     tk.Label(

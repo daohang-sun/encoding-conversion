@@ -32,7 +32,6 @@ from .widgets import (
     RoundedBox,
     ScrollFrame,
     StyledMenu,
-    divider,
     draw_icon,
     draw_round_rect,
     make_pill,
@@ -392,7 +391,7 @@ class PreviewPage:
         susp_text.pack(side=tk.LEFT, fill=tk.X, expand=True)
         tk.Label(
             susp_text, textvariable=self.susp_title_var, font=theme.fonts["small_bold"],
-            fg="#92400E", bg=Colors.WARNING_BG, anchor=tk.W,
+            fg=Colors.WARNING, bg=Colors.WARNING_BG, anchor=tk.W,
         ).pack(anchor=tk.W)
         tk.Label(
             susp_text, textvariable=self.susp_desc_var, font=theme.fonts["small"],
@@ -418,7 +417,7 @@ class PreviewPage:
         ).pack(side=tk.LEFT)
         make_pill(
             info_row, theme, textvariable=self.codec_pill_var,
-            bg=Colors.PRIMARY, fg="#FFFFFF", padx=10, pady=4,
+            bg=Colors.PRIMARY, fg=Colors.FG_ON_ACCENT, padx=10, pady=4,
         ).pack(side=tk.LEFT, padx=(px(8), px(10)))
         tk.Label(
             info_row, textvariable=self.toolbar_hint_var, font=theme.fonts["small"],
@@ -1156,7 +1155,8 @@ class PreviewPage:
             draw_round_rect(row, bx1, cy - bh / 2.0, bx1 + badge_w, cy + bh / 2.0,
                             bh / 2.0, fill=Colors.PRIMARY)
             row.create_text(bx1 + badge_w / 2.0, cy, text="推荐",
-                            font=self._font_cand_tiny, fill="#FFFFFF", anchor="center")
+                            font=self._font_cand_tiny, fill=Colors.FG_ON_ACCENT,
+                            anchor="center")
             x = bx1 + badge_w
 
         row.create_text(w - px(12), cy, text=score_text, font=score_font,

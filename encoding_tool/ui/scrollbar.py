@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import tkinter as tk
 
-from ..config import Colors, Components, Motion, Primitives
+from ..config import Components, Motion, Primitives
 from . import debounce, shapes
 from .animation import mix_color, tween
 

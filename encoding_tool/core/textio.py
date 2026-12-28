@@ -9,7 +9,6 @@ import shutil
 import tempfile
 import time
 from dataclasses import dataclass
-from pathlib import Path
 
 from ..config import DEFAULT_READ_LIMIT
 from .encodings import detect_bom, normalize

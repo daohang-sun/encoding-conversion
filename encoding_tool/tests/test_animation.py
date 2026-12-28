@@ -30,6 +30,25 @@ class TestParseGeometry(unittest.TestCase):
         self.assertEqual(parse_geometry("100"), (0, 0, 0, 0))
 
 
+class TestFrameScheduling(unittest.TestCase):
+    """帧时刻对齐：回调耗时 / 计时器抖动不得逐帧累加。"""
+
+    def test_next_frame_aligns_to_tick_grid(self):
+        # 60fps（16ms 拍）：帧回调在 t0+22ms 结束 → 下一拍是 t0+32ms
+        self.assertEqual(animation._next_delay(0.0, 0.022, 0.016), 10)
+        # 回调很快结束：仍等满下一拍（t0+16ms 处再取 1ms 余量）
+        self.assertEqual(animation._next_delay(0.0, 0.002, 0.016), 14)
+
+    def test_late_frame_skips_missed_ticks(self):
+        # 卡到 50ms 才回来：直接对齐 t0+64ms，而不是从 now 再等一个完整 16ms
+        self.assertEqual(animation._next_delay(0.0, 0.050, 0.016), 14)
+        self.assertEqual(animation._next_delay(0.0, 0.120, 0.016), 8)
+
+    def test_delay_is_always_positive(self):
+        self.assertGreaterEqual(animation._next_delay(0.0, 0.0159999, 0.016), 1)
+        self.assertGreaterEqual(animation._next_delay(0.0, 1.0, 1.0), 1)
+
+
 class TestMixColor(unittest.TestCase):
     def test_endpoints(self):
         self.assertEqual(mix_color("#000000", "#ffffff", 0.0), "#000000")

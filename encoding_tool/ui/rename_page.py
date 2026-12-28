@@ -46,7 +46,6 @@ from .widgets import (
     SearchEntry,
     SegmentedControl,
     StyledMenu,
-    divider,
     draw_round_rect,
     make_step_badge,
 )
@@ -83,15 +82,6 @@ def _shorten(text: str, limit: int = 30) -> str:
     if len(text) <= limit:
         return text
     return text[: max(1, limit - 1)] + "…"
-
-
-def _elide_mid(text: str, limit: int = 30) -> str:
-    text = text or ""
-    if len(text) <= limit:
-        return text
-    keep = max(4, limit - 1)
-    head = keep * 2 // 3
-    return text[:head] + "…" + text[-(keep - head):]
 
 
 def _fmt_count(n: int) -> str:
@@ -293,7 +283,7 @@ class RenamePage:
         rec_row.pack(fill=tk.X, pady=(px(8), 0))
         self.rec_title_label = tk.Label(
             rec_row, textvariable=self.rec_title_var, font=theme.fonts["title"],
-            fg="#FFFFFF", bg=Colors.BG_HEADER, anchor=tk.W, justify=tk.LEFT,
+            fg=Colors.FG_ON_ACCENT, bg=Colors.BG_HEADER, anchor=tk.W, justify=tk.LEFT,
         )
         self.rec_title_label.pack(side=tk.LEFT)
         self.first_badge = Pill(
@@ -303,7 +293,7 @@ class RenamePage:
         self.first_badge.pack(side=tk.LEFT, padx=(px(8), 0))
         self.rec_sub_label = tk.Label(
             self.rec_inner, textvariable=self.rec_sub_var, font=theme.fonts["small"],
-            fg="#C7D7D0", bg=Colors.BG_HEADER, anchor=tk.W, justify=tk.LEFT,
+            fg=Colors.HEADER_TEXT, bg=Colors.BG_HEADER, anchor=tk.W, justify=tk.LEFT,
         )
         self.rec_sub_label.pack(anchor=tk.W, pady=(px(8), 0))
         self.rec_meter = tk.Canvas(
@@ -314,7 +304,7 @@ class RenamePage:
         self.rec_meter.bind("<Configure>", lambda _e: self._queue_rec_meter())
         tk.Label(
             self.rec_inner, text="按文件名结构自动打分，点选右侧方案可切换",
-            font=theme.fonts["small"], fg="#93A9A1", bg=Colors.BG_HEADER,
+            font=theme.fonts["small"], fg=Colors.HEADER_MUTED, bg=Colors.BG_HEADER,
             anchor=tk.W, justify=tk.LEFT, wraplength=px(212),
         ).pack(anchor=tk.W, pady=(px(12), 0))
 
@@ -855,7 +845,7 @@ class RenamePage:
         if getattr(self, "_rec_meter_key", None) == meter_key:
             return
         canvas.delete("all")
-        draw_round_rect(canvas, 0, 0, w, h, h / 2.0, fill="#33544B")
+        draw_round_rect(canvas, 0, 0, w, h, h / 2.0, fill=Colors.HEADER_TRACK)
         ratio = max(0.0, min(1.0, float(self._rec_score) / 100.0))
         if ratio > 0:
             fw = max(h, w * ratio)

@@ -7,6 +7,10 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
+.pytest_cache/
+
+# 工具本地配置
+.claude/settings.local.json
 
 # WorkBuddy 工作区数据
 .workbuddy/

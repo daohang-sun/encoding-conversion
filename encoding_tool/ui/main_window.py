@@ -33,7 +33,6 @@ from .toast import Toast
 from .widgets import (
     FlatButton,
     HoverRow,
-    IconButton,
     RoundedBox,
     StyledMenu,
     draw_icon,
@@ -139,7 +138,7 @@ class MainWindow:
         self.theme = Theme(root)
         self.toast = Toast(root, self.theme)
         self.chrome = FramelessWindow(root, on_close=self.on_close)
-        self._page_shown = False
+        self._prewarm_id = None
         root.bind("<Button-1>", self._on_root_click_add_menu, add="+")
         self._build_all()
 
@@ -147,6 +146,8 @@ class MainWindow:
         initial_window_size(root, self.theme)
         self._setup_dnd()
         self._bind_dpi_watch()
+        # 让隐藏页在首个空闲拍里按真实窗口尺寸预热一次排版（见 _prewarm_pages）
+        self._schedule_prewarm()
 
     # ── 布局 ────────────────────────────────────────────────────
     def _build_all(self) -> None:
@@ -204,7 +205,7 @@ class MainWindow:
         content.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self._content = content
 
-        # host 负责 pack 切换，inner 用 place 承载页面，供切换动画做位移
+        # host 负责挂载切换（place 铺满 / 卸载），inner 铺满 host 承载页面
         self._rename_host = tk.Frame(content, bg=Colors.BG_MAIN)
         self._preview_host = tk.Frame(content, bg=Colors.BG_MAIN)
         self._rename_inner = tk.Frame(self._rename_host, bg=Colors.BG_MAIN)
@@ -507,8 +508,8 @@ class MainWindow:
                          highlightthickness=0, bd=0)
         logo.pack(side=tk.LEFT)
         draw_round_rect(logo, 0, 0, logo_size, logo_size, px(10), fill=Colors.PRIMARY)
-        draw_icon(logo, "swap", "#FFFFFF", px(18), cx=logo_size / 2, cy=logo_size / 2,
-                  stroke=1.6)
+        draw_icon(logo, "swap", Colors.FG_ON_ACCENT, px(18), cx=logo_size / 2,
+                  cy=logo_size / 2, stroke=1.6)
         btext = tk.Frame(brand, bg=Colors.BG_SIDEBAR)
         btext.pack(side=tk.LEFT, padx=(px(10), 0))
         tk.Label(
@@ -581,7 +582,7 @@ class MainWindow:
             size = px(24)
             shapes.aa_clear(btn)
             if self._add_menu_open:
-                fill, fg, text = Colors.PRIMARY, "#FFFFFF", "×"
+                fill, fg, text = Colors.PRIMARY, Colors.FG_ON_ACCENT, "×"
             else:
                 fill, fg, text = Colors.BG_SUBTLE, Colors.TEXT_SECONDARY, "+"
             shapes.draw_circle(btn, size / 2.0, size / 2.0, size,
@@ -1151,62 +1152,72 @@ class MainWindow:
         if key not in _PAGE_LABELS:
             key = "rename"
         self.active_page = key
-        for host in (self._rename_host, self._preview_host):
-            if host is not None:
-                host.pack_forget()
-        host = self._rename_host if key == "rename" else self._preview_host
-        if host is not None:
-            host.pack(fill=tk.BOTH, expand=True)
-        inner = self._rename_inner if key == "rename" else self._preview_inner
-        if inner is not None:
-            if self._page_shown:
-                self._slide_page_in(inner)
-            else:
-                self._cancel_slide(inner)
-                try:
-                    inner.place_configure(y=0)
-                except Exception:
-                    pass
-                self._page_shown = True
+        self._apply_page_hosts(key)
         self.crumb_var.set(f"工作台 / {_PAGE_LABELS[key]}")
         self.topbar_hint_var.set(_TOP_HINTS[key])
         self._style_nav()
         if not silent:
             self.update_status_meta()
 
-    def _cancel_slide(self, inner) -> None:
-        tw = getattr(inner, "_slide_tween", None)
-        if tw is not None:
+    def _apply_page_hosts(self, key: str) -> None:
+        """只保留当前页容器挂载（place 铺满）：隐藏页卸载后不占重绘、不进 Tab 链。
+
+        不做整页滑入补间：Tk 里移动/挂载整页会触发数百个子窗口重排重绘
+        （2× DPI 实测 50–290ms），逐帧位移只会把一次卡顿摊成假动画。
+        """
+        target = self._rename_host if key == "rename" else self._preview_host
+        for host in (self._rename_host, self._preview_host):
+            if host is None:
+                continue
             try:
-                tw.cancel()
+                if host is target:
+                    if not host.winfo_manager():
+                        host.place(x=0, y=0, relwidth=1, relheight=1)
+                    tk.Misc.lift(host)
+                elif host.winfo_manager():
+                    host.place_forget()
             except Exception:
                 pass
-            inner._slide_tween = None
 
-    def _slide_page_in(self, inner) -> None:
-        """新页面从下方 14px 缓出滑入（约 170ms），赋予工作区切换的层次感。"""
-        if self._closing:
-            return
-        self._cancel_slide(inner)
-        dy = self.theme.px(14)
+    def _schedule_prewarm(self) -> None:
+        """把隐藏页排版预热挂到下一个空闲拍（此时窗口已按工作区尺寸 Configure）。"""
+        if self._prewarm_id is not None:
+            try:
+                self.root.after_cancel(self._prewarm_id)
+            except Exception:
+                pass
+            self._prewarm_id = None
         try:
-            inner.place_configure(y=dy)
+            self._prewarm_id = self.root.after_idle(self._prewarm_pages)
         except Exception:
+            self._prewarm_id = None
+
+    def _prewarm_pages(self) -> None:
+        """让隐藏页按真实尺寸完成一次排版后卸载，切页不再付首次整页布局成本。
+
+        默认启动只挂载当前页；首次切到另一页时那一次整页排版（2× DPI 实测
+        170–290ms）会冻结在点击瞬间。这里在首个空闲拍把隐藏页垫在活动页
+        下方（不可见、不抢焦点）排版一次即卸载；之后每次切页只剩挂载重绘。
+        """
+        self._prewarm_id = None
+        if self._closing or self._rename_host is None or self._preview_host is None:
             return
-
-        def apply(t: float) -> None:
-            inner.place_configure(y=int(round(dy * (1.0 - t))))
-
-        def done() -> None:
-            inner._slide_tween = None
-            try:
-                inner.place_configure(y=0)
-            except Exception:
-                pass
-
-        inner._slide_tween = tween(
-            self.root, 0.17, apply, easing="ease_out", on_done=done,
-        )
+        active = self._rename_host if self.active_page == "rename" else self._preview_host
+        inert = self._preview_host if active is self._rename_host else self._rename_host
+        try:
+            if not active.winfo_exists() or not inert.winfo_exists():
+                return
+            if inert.winfo_manager():      # 已挂载（正在显示或无隐藏页）无需预热
+                return
+            if not active.winfo_manager():
+                active.place(x=0, y=0, relwidth=1, relheight=1)
+            inert.place(x=0, y=0, relwidth=1, relheight=1)
+            tk.Misc.lower(inert)            # 垫在当前页下方：预热期间不可见
+            self.root.update_idletasks()    # 跑完隐藏页内部 pack 排版
+            inert.place_forget()
+            tk.Misc.lift(active)
+        except Exception:
+            _log.debug("隐藏页预热失败", exc_info=True)
 
     def _style_nav(self) -> None:
         """切换选中：胶囊滑向目标项（可中断，终态显式落位）。"""
@@ -1957,6 +1968,12 @@ class MainWindow:
             self.status_var.set(status)
 
     def _destroy_ui(self) -> None:
+        if self._prewarm_id is not None:
+            try:
+                self.root.after_cancel(self._prewarm_id)
+            except Exception:
+                pass
+            self._prewarm_id = None
         if self._meta_after is not None:
             try:
                 self.root.after_cancel(self._meta_after)
@@ -2072,6 +2089,7 @@ class MainWindow:
         initial_window_size(self.root, self.theme)
         self._restore_ui_state(state)
         self._setup_dnd()
+        self._schedule_prewarm()
 
     # ── 关闭 ────────────────────────────────────────────────────
     def on_close(self) -> None:
@@ -2090,7 +2108,7 @@ class MainWindow:
                 return
         self._closing = True
         debounce.cancel(self.root, "dpi_check")   # 撤掉挂起的 DPI 尾沿检查
-        for attr in ("_meta_after", "_add_anim_id"):
+        for attr in ("_meta_after", "_add_anim_id", "_prewarm_id"):
             aid = getattr(self, attr, None)
             if aid is not None:
                 try:

@@ -362,7 +362,7 @@ class Theme:
             background=[("active", Colors.BG_SUBTLE)],
         )
 
-        # 下拉框已改为自绘 DropDown（ui/widgets.py），TCombobox 样式随之移除
+        # 下拉框已改为自绘 DropDown（ui/widgets/menu.py），TCombobox 样式随之移除
 
         # 进度条（仅状态栏使用）
         style.configure(
@@ -375,27 +375,7 @@ class Theme:
             thickness=self.px(6),
         )
 
-        # 滚动条
-        for orient in ("Vertical", "Horizontal"):
-            name = f"Work.{orient}.TScrollbar"
-            style.configure(
-                name,
-                width=self.px(9),
-                background=Colors.BORDER_STRONG,
-                troughcolor=Colors.BG_CARD,
-                bordercolor=Colors.BG_CARD,
-                lightcolor=Colors.BORDER_STRONG,
-                darkcolor=Colors.BORDER_STRONG,
-                arrowcolor=Colors.TEXT_MUTED,
-                arrowsize=self.px(8),
-                gripcount=0,
-                borderwidth=0,
-                relief="flat",
-            )
-            style.map(
-                name,
-                background=[("active", Colors.TEXT_MUTED), ("pressed", Colors.PRIMARY)],
-            )
+        # 滚动条已全部换成自绘 ui/scrollbar.py（ScrollBar），ttk TScrollbar 样式已无用
 
 
 def initial_window_size(root, theme: Theme, need_w: int = 1360, need_h: int = 880) -> None:

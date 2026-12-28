@@ -5,8 +5,12 @@
 
 * ``Tween`` 是一次动画的句柄，可随时 ``cancel()``；
 * 控件销毁 / 窗口关闭后动画自动终止（回调异常即停），不留悬挂的 after；
-* ``tween_color`` 平滑过渡控件颜色配置项，替代瞬间跳变的悬停反馈；
-* ``animate_geometry`` 在 ``geometry()`` 字符串单位内插值，避免 DPI 单位混用。
+* 帧时刻以起点为基准对齐（``t0 + k·interval``）：单帧回调耗时和 Tk 计时器误差
+  不会逐帧累加导致动画「越跑越慢」；掉帧时直接跳到下一整拍而不是再等一个间隔；
+* ``tween_color`` 平滑过渡控件颜色配置项，替代瞬间跳变的悬停反馈;
+* 只驱动**便宜**的绘制（画布项、小面积颜色、原生 alpha）；整页排版 / 整窗
+  重排这类昂贵操作不做逐帧补间 —— Tk 每帧都会同步重绘所有尺寸变化的子窗口，
+  在这种操作上做补间只会得到「更卡」的假动画。
 
 本模块只依赖 ``tkinter`` 与标准库，不持有全局单例，测试可直接构造。
 """
@@ -49,6 +53,16 @@ EASINGS: dict[str, Callable[[float], float]] = {
     "ease_in_out": ease_in_out,
     "ease_out_back": ease_out_back,
 }
+
+def _next_delay(t0: float, now: float, interval: float) -> int:
+    """下一帧距现在的毫秒数：对齐到 t0 + k·interval 的第一个未来整拍。
+
+    回调耗时 / 计时器抖动不会逐帧累加；若已越过若干拍（掉帧），直接跳到
+    下一个整拍而不是从 now 重新等一个完整间隔（避免动画越跑越慢）。
+    """
+    due = t0 + (int((now - t0) / interval) + 1) * interval
+    return max(1, int(round((due - now) * 1000)))
+
 
 # 运行中的动画强引用：防止 Tween 被 GC 后 Tcl after 回调变成
 # "invalid command name"（窗口销毁时会向 stderr 刷屏）。
@@ -144,7 +158,10 @@ class Tween:
                     _log.debug("动画完成回调失败: %s", exc)
             return
         try:
-            self._after_id = self._anchor.after(self._interval, self._step)
+            # 帧时刻对齐到 t0 + k·interval（在回调**之后**取当前时间）：
+            # 单帧耗时 / 计时器抖动不会逐帧累加，掉帧时直接跳到下一整拍。
+            delay = _next_delay(self._t0, time.monotonic(), self._interval / 1000.0)
+            self._after_id = self._anchor.after(delay, self._step)
         except Exception:
             self._retire()
             self._after_id = None
@@ -277,7 +294,10 @@ def tween_color(
     return tw
 
 
-# ── 窗口几何过渡（最大化 / 还原 / 贴边）─────────────────────────
+# ── 窗口几何字符串解析 ──────────────────────────────────────────
+# 不再提供几何补间：窗口 resize 会触发 Tk 对数百个子窗口整窗重排 + 重绘
+# （2× DPI 实测单步 190–320ms），逐帧 geometry() 只会把一次卡顿摊成一串卡顿；
+# 最大化 / 还原 / 贴边改为即时落位（见 chrome.py）。
 
 
 _GEOM_RE = re.compile(r"^(\d+)x(\d+)([+-]\d+)([+-]\d+)$")
@@ -289,45 +309,3 @@ def parse_geometry(geom: str) -> tuple[int, int, int, int]:
     if m is None:
         return 0, 0, 0, 0
     return int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
-
-
-def animate_geometry(
-    root,
-    target: tuple[int, int, int, int],
-    *,
-    duration: float = 0.16,
-    easing: str = "ease_out",
-    on_done: Callable[[], None] | None = None,
-    attr: str = "_geom_tween",
-) -> Tween | None:
-    """把窗口几何从当前值平滑过渡到 (w, h, x, y)。
-
-    读写都走 ``geometry()``，保证与 Tk 的 DPI 单位一致；旧的几何动画会被取消。
-    """
-    prev = getattr(root, attr, None)
-    if prev is not None:
-        try:
-            prev.cancel()
-        except Exception:
-            pass
-    w0, h0, x0, y0 = parse_geometry(root.geometry())
-    w1, h1, x1, y1 = (int(v) for v in target)
-    if (w0, h0, x0, y0) == (w1, h1, x1, y1):
-        setattr(root, attr, None)
-        if on_done is not None:
-            try:
-                on_done()
-            except Exception:
-                pass
-        return None
-
-    def apply(t: float) -> None:
-        w = int(round(w0 + (w1 - w0) * t))
-        h = int(round(h0 + (h1 - h0) * t))
-        x = int(round(x0 + (x1 - x0) * t))
-        y = int(round(y0 + (y1 - y0) * t))
-        root.geometry(f"{w}x{h}+{x}+{y}")
-
-    tw = tween(root, duration, apply, easing=easing, on_done=on_done)
-    setattr(root, attr, tw)
-    return tw

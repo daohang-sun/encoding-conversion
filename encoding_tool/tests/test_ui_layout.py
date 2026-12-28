@@ -33,6 +33,32 @@ class TestNarrowLayout(unittest.TestCase):
         except Exception:
             pass
 
+    def test_page_switch_mounts_only_active_host_after_prewarm(self):
+        """切页只挂载当前页容器：隐藏页预热后卸载（不占重绘、不进 Tab 链）。"""
+        self.root.update()   # 首个空闲拍：隐藏页预热完成
+        ren_h, prev_h = self.main._rename_host, self.main._preview_host
+        self.assertIsNone(self.main._prewarm_id)
+        self.assertTrue(ren_h.winfo_manager())
+        self.assertFalse(bool(prev_h.winfo_manager()))
+        self.main._set_active_page("preview", silent=True)
+        self.assertTrue(prev_h.winfo_manager(), "切页应同步挂载目标页")
+        self.assertFalse(bool(ren_h.winfo_manager()), "隐藏页应同步卸载")
+        self.root.update()
+        self.assertEqual(self.main.active_page, "preview")
+        self.main._set_active_page("rename", silent=True)
+        self.assertTrue(ren_h.winfo_manager())
+        self.assertFalse(bool(prev_h.winfo_manager()))
+
+    def test_segmented_slide_frames_use_vector_not_photos(self):
+        """分段控件动画中间帧不重建超采样贴图（每帧宽度变化必然缓存未命中）。"""
+        seg = self.main.rename_page.filter_control
+        seg._draw(live=True)
+        self.assertEqual(getattr(seg, "_aa_imgs", []), [],
+                         "动画中间帧应走矢量绘制，不生成 AA 贴图")
+        seg._draw()
+        self.assertTrue(getattr(seg, "_aa_imgs", []),
+                        "静止帧应回到抗锯齿贴图")
+
     def test_window_uses_program_icon(self):
         icon = app_icon_path()
         self.assertIsNotNone(icon)
@@ -625,8 +651,11 @@ class TestMenuAndResize(unittest.TestCase):
 
     def test_menu_buttons_are_keyboard_reachable(self):
         """菜单按钮可聚焦、带助记键，Alt 键能直接打开，← → 可在菜单栏移动。"""
-        # Tk 无法在未映射窗口上移动键盘焦点，本用例需要真实映射的窗口。
+        # Tk 无法在未映射窗口上移动键盘焦点，本用例需要真实映射并激活的窗口。
+        # 前台锁下新窗口可能不会自动激活，显式 focus_force 避免受桌面环境影响。
         self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
         self.root.update()
         for label, key in (("文件", "f"), ("工具", "t"), ("帮助", "h")):
             btn = self.main._menu_buttons[label]

@@ -7,16 +7,24 @@
 
 零第三方依赖，仅使用 Python 标准库（`tkinter` / `ttk` / `unittest`）。
 
-## 绿色版（免安装）
+## 绿色版（免安装，可放 U 盘）
 
 ```
-dist/EncodingTool/EncodingTool.exe
+dist/EncodingTool/EncodingTool.exe                # 绿色版文件夹
+dist/EncodingTool-portable-<版本>.zip             # 便携压缩包（解压即用）
 ```
 
-双击即可运行。**不需要安装、不需要 Python、不需要联网**，整个 `EncodingTool`
-文件夹可以拷到别的电脑或 U 盘。
+双击即可运行。**不需要安装、不需要 Python、不需要联网**。把整个 `EncodingTool`
+文件夹（或解压便携 zip）拷到 U 盘 / 别的电脑即可直接使用。
 
-> `exe` 依赖同目录的 `_internal` 文件夹，**必须整个文件夹一起拷贝**，只拷 exe 无法运行。
+- **便携模式（默认）**：`exe` 同目录带有 `portable.ini` 时，日志、撤销记录、最近文件都写入
+  同目录的 `data\` 文件夹——使用记录跟着 U 盘 / 文件夹一起走，不在本机 `%LOCALAPPDATA%` 留痕。
+- **写保护自动回退**：U 盘只读或目录不可写时，自动改用本机 `%LOCALAPPDATA%\EncodingTool`，照常运行。
+- **切换本机模式**：删除同目录的 `portable.ini`，即固定使用本机数据目录。
+- 环境变量 `ENCODING_TOOL_DATA_DIR` 优先级最高，可强制指定任意数据目录。
+
+> `exe` 依赖同目录的 `_internal` 文件夹，**必须整个文件夹一起拷贝**（或直接用便携 zip），
+> 只拷 exe 无法运行。
 
 重新构建：
 
@@ -58,7 +66,7 @@ python -m encoding_tool --probe path/to/file.txt
 # 绿色版：EncodingTool.exe --probe path/to/file.txt
 ```
 
-主窗口为 **Win11 风格工作台（v4.1.0）**，按 Windows 11 视觉习惯与
+主窗口为 **Win11 风格工作台（v4.4.0）**，按 Windows 11 视觉习惯与
 [ui-ux-pro-max](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill) 的
 设计规范（三层 token、动效时长分档、状态不位移、可中断动画）重做了窗口与交互：
 
@@ -69,8 +77,9 @@ python -m encoding_tool --probe path/to/file.txt
   Win11 圆角与 DWM 投影自动挂载；`ENCODING_TOOL_NATIVE_WINDOW=1` 可回退原生标题栏。
 - **三层设计令牌**（`config.Primitives → Colors → Components`，另含 `Motion` 动效层）：
   原始色阶 / 4px 间距节奏 / 圆角与字号阶梯 / 动效时长按用途分档（按下 100ms、
-  颜色 150ms、位移 200ms、入场 220ms、退场 = 入场×65%），组件尺寸全部引用语义层，
-  页面不散落硬编码；`Motion.enabled()` 尊重系统「动画效果」开关与
+  颜色 150ms、位移 200ms、入场 220ms、退场 = 入场×65%），组件尺寸引用语义层，
+  UI 目录不散落硬编码色值（唯一例外是弹层透明色键 `_TRANSPARENT_KEY`，由
+  `test_design_system.py` 守护）；`Motion.enabled()` 尊重系统「动画效果」开关与
   `ENCODING_TOOL_REDUCE_MOTION=1`，关闭时所有补间直接跳到终态。
 - **抗锯齿形状**（`ui/shapes.py`，4× 超采样 + 已知底色边缘混合，零依赖）：
   步骤徽章、状态圆点、任务进展勾选圈、单选圆点、复选框、徽标胶囊、滚动条滑块
@@ -78,11 +87,16 @@ python -m encoding_tool --probe path/to/file.txt
 - **Win11 滚动条**（`ui/scrollbar.py`）：无箭头细圆角滑块、专用列不挤占布局、
   滚动 / 悬停淡入（颜色插值模拟）、闲置回落 35% 常驻提示、拖动滑块直接拖内容、
   点轨道翻页；与 `ttk.Scrollbar` 同 API，接入审核表 / 预览 / 日志 / 对话框 / 滚动容器。
-- **动效体系**（`ui/animation.py` 补间引擎，约 60 FPS）：侧栏选中胶囊滑动切换
-  （180ms，可中断、终态显式）、分段筛选白色滑块滑动（200ms）、工作区切换页面
-  14px 缓出滑入（170ms）、Toast 回弹入场 + 滑出退场、按钮悬停变色 / 按下加深
-  （不改布局边界）、最大化 / 还原 / 贴边几何过渡、对话框 160ms 淡入；窗口关闭时
-  统一取消全部动画，不留悬挂回调。
+- **自绘下拉选择器**（`widgets.DropDown`，全面替代 `ttk.Combobox`）：圆角字段 + 当前值 +
+  chevron，悬停 / 按下补间；选项层与菜单同风格（不抢焦点，点外 / Esc 关闭，选中项打 ✓），
+  长列表限高滚动并把选中项自动滚入视野；诊断页编码筛选、另存为与自定义编码对话框共 6 处统一。
+- **动效体系**（`ui/animation.py` 补间引擎，约 60 FPS，帧时刻对齐 `t0 + k·间隔` 不逐帧漂移）：
+  侧栏选中胶囊滑动（180ms，可中断、终态显式）、分段筛选白色滑块滑动（200ms；动画中间帧
+  走矢量绘制、静止帧才换 4× 超采样贴图，单帧绘制 ~2ms）、Toast 回弹入场 + 滑出退场、
+  按钮悬停变色 / 按下加深（不改布局边界）、对话框 160ms 淡入；窗口关闭时统一取消全部
+  动画，不留悬挂回调。**整页排版 / 整窗重排不做逐帧补间**：切页改为隐藏页启动时预热排版、
+  切换只做挂载/卸载（首次切页由 ~250ms 降到 ~80ms）；最大化 / 还原 / 贴边即时落位
+  （Tk 改窗口尺寸本身即 190–320ms 整窗重绘，逐帧 `geometry()` 只会把一次卡顿摊成一串）。
 - **结构**：左侧 216px 侧栏（品牌、**文件名转换 / 文本诊断** 两个工作区导航（胶囊选中滑动）、「当前任务」路径列表与悬停显示的 `+` 圆形添加按钮（点击动画展开「添加文件 / 添加文件夹」）、最近处理前 3 条 +「查看全部」、底部运行日志入口），顶部标题栏（菜单 + 拖拽提示 + `Ctrl O` 键帽 + Win11 窗口按钮），底部状态栏（状态圆点 + 当前页面扫描/预览元信息 + 运行日志开关，后台任务时显示进度条）。内容区在两个工作区之间切换：
 
 - **文件名转换**：按 **① 编码方案 → ② 预览、审核与执行** 两步卡片排列（来源路径统一在左侧「当前任务」列表管理，页面头不再重复添加入口）。
@@ -105,10 +119,10 @@ python -m encoding_tool --probe path/to/file.txt
 - 独立打开文本诊断时，工具栏按钮为「应用到文件名转换」：写入全局源编码并切回文件名转换；若目标编码与之相同会自动换成原源编码或备选，避免同编码空转。
 - 扫描进行中行内「预览」入口禁用；同一文件再次进入预览可复用当前诊断状态。带回编码后若需恢复全局方案，可在审核表该行右键「恢复跟随全局源编码」。
 
-界面与交互要点（v4.1.0）：
+界面与交互要点（v4.4.0）：
 
 - 视觉语言（Win11 + 冷灰表面）：中性冷灰 `#F5F5F7` 底 / `#FFFFFF` 卡片、冷灰细边框 `#E3E3E6`、近黑文字 `#1D1D1F`、青黛墨绿主色 `#236152`、胶囊标签、扁平按钮（主 / 次 / 幽灵 / 柔色，悬停 / 按下均有补间反馈）与分段筛选（滑块滑动）；圆角卡片内分步骤编号（抗锯齿圆形）。窗口为无边框 Win11 标题栏样式（`ui/chrome.py`），`ENCODING_TOOL_NATIVE_WINDOW=1` 可回退原生标题栏。
-- 编码方案识别（`core/schemes.py`）在后台线程执行，切换路径 / 手动编码时旧结果自动作废，不再阻塞主线程；平台筛选等表格交互中，行高亮与可转换勾选彻底分离（点行只高亮，点第 1 列才切换勾选）。三套视觉语义互不共用颜色：**行焦点高亮**用中性冷灰蓝（`TREE_SELECT`）、**☑ 勾选**只用首列符号、**推荐 / 当前选中**才用墨绿。
+- 编码方案识别（`core/schemes.py`）在后台线程执行，切换路径 / 手动编码时旧结果自动作废，不再阻塞主线程；平台筛选等表格交互中，行高亮与可转换勾选彻底分离（点行只高亮，点第 1 列才切换勾选）。三套视觉语义互不共用颜色：**行焦点高亮**用中性冷灰（`TREE_SELECT #E5E5EA`）、**☑ 勾选**只用首列符号、**推荐**才用墨绿徽标（候选列表的「当前正在预览」用中性底色 + 左侧强调条）。
 - 撤销按钮按历史可用性启用：`renamer.has_undoable_batch()` 按（路径 / inode / mtime / size）缓存日志探测结果，无可撤销批次时「撤销上次」与结果条「撤销本次」均置灰。
 - 单文件源编码覆盖只对当前任务列表内的文件生效，任务外文件返回 `out_of_scope` 且不写覆盖；从独立诊断「应用到文件名转换」时若目标编码与源编码相同会自动换成备选，避免同编码空转。
 - 撤销日志 / 最近记录 / 诊断报告读写时持有跨进程文件锁（`core/fslock.py`），并发实例不会互相覆盖；撤销部分失败时只保留失败项记录，不丢失整批可撤销信息。
@@ -157,10 +171,17 @@ python -m unittest
 │  ├─ ui/                         # 展示与事件绑定（v3 工作台）
 │  │  ├─ theme.py                 # DPI 感知回退链、缩放系数（GetDpiForWindow 优先）、ttk 样式、工作区计算
 │  │  ├─ chrome.py                # 无边框窗口：Win11 标题栏按钮、拖动/贴边、8 向缩放把手、圆角与投影
-│  │  ├─ animation.py             # 补间动画引擎：缓动曲线、颜色插值、几何过渡、窗口淡入、减少动态效果、统一取消
+│  │  ├─ animation.py             # 补间动画引擎：缓动曲线、颜色插值、整拍对齐调度、窗口淡入、减少动态效果、统一取消
 │  │  ├─ shapes.py                # 抗锯齿形状：4× 超采样 PhotoImage（圆/环/圆角矩形/胶囊），消除毛边
 │  │  ├─ scrollbar.py             # Win11 风格滚动条：圆角滑块、淡入淡出、拖动/翻页（兼容 ttk.Scrollbar API）
-│  │  ├─ widgets.py               # 卡片、扁平按钮（悬停/按下补间）、图标按钮、分段筛选（滑块动画）、搜索框、滚动容器、表格、线性图标
+│  │  ├─ debounce.py              # 尾沿防抖（纯绘制类 Configure 合并、销毁后静默丢弃）
+│  │  ├─ widgets/                 # 通用界面组件包（对外统一 from .widgets import）
+│  │  │  ├─ __init__.py           # 公开导出（卡片、按钮、胶囊、分段、滚动容器、菜单、下拉）
+│  │  │  ├─ _base.py              # 父级底色探测、圆角矩形、线性图标、圆角补角层
+│  │  │  ├─ surface.py            # RoundedBox / Card / HoverRow 圆角表面容器
+│  │  │  ├─ controls.py           # Pill / CheckBox / FlatButton / SegmentedControl / 小组件
+│  │  │  ├─ scroll.py             # ScrollFrame / SearchEntry / ScrollableTable
+│  │  │  └─ menu.py               # StyledMenu / DropDown 自绘弹层与只读下拉选择器
 │  │  ├─ toast.py                 # 右下角轻提示（成功/提示/警告/错误，可带撤销等动作）
 │  │  ├─ dialogs.py               # 汇总/详情对话框、另存为选项
 │  │  ├─ dnd.py                   # Windows 拖拽打开（WM_DROPFILES）
@@ -175,7 +196,8 @@ python -m unittest
 │  ├─ make_icon.py                # 生成 app.ico（需要 Pillow）
 │  ├─ app.ico                     # 应用图标
 │  └─ version_info.txt            # Windows 版本资源
-├─ dist/EncodingTool/             # 绿色版产物（可执行程序 + 依赖）
+├─ dist/EncodingTool/             # 绿色版产物（可执行程序 + 依赖；便携模式带 portable.ini）
+├─ dist/EncodingTool-portable-*.zip  # 便携压缩包（解压到 U 盘即用）
 ├─ docs/
 │  ├─ 改造方案.md                 # 重构方案（原始需求文档）
 │  └─ 评审与交接.md               # 评审结论、已做修改、后续任务清单
@@ -196,7 +218,8 @@ python -m unittest
 | 最近文件 | `%LOCALAPPDATA%\EncodingTool\recent.json`（最多 10 条） |
 
 - 日志与用户目录按需创建，`import encoding_tool` 不产生任何目录或 DPI 副作用。
-- 可通过环境变量 `ENCODING_TOOL_DATA_DIR` 覆盖用户数据目录（便于测试/便携使用）。
+- **绿色版便携模式**：`exe` 同目录存在 `portable.ini` 时，上述三类数据改存同目录 `data\`（日志在 `data\logs\`），整夹拷到 U 盘随行；`data\` 不可写（只读 U 盘）自动回退 `%LOCALAPPDATA%\EncodingTool`；删除 `portable.ini` 即固定使用本机目录。便携判定结果进程内缓存，不会每次读写都探测。
+- 可通过环境变量 `ENCODING_TOOL_DATA_DIR` 覆盖用户数据目录（优先级最高，便于测试/自定义位置）。
 
 ## 关键行为与安全说明
 

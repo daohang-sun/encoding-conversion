@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
 """无边框窗口控制（Win11 风格）：标题栏按钮、拖动移动、边缘缩放、
-最大化 / 还原动画、拖拽贴边（顶 = 最大化，左右 = 半屏）、圆角与投影。
+最大化 / 还原、拖拽贴边（顶 = 最大化，左右 = 半屏）、圆角与投影。
+
+最大化 / 还原 / 贴边**即时落位**：Tk 下改窗口尺寸会让数百个子窗口整窗重排
+重绘（2× DPI 实测单步 190–320ms），逐帧 geometry() 补间只会把一次卡顿摊成
+一串更明显的卡顿，因此不做几何动画（与系统「最大化即时完成」的体验一致）。
 
 设计要点：
 * 仅 Windows 启用 ``overrideredirect``；其他平台或 ``ENCODING_TOOL_NATIVE_WINDOW=1``
@@ -19,11 +23,12 @@ import ctypes
 import logging
 import os
 import sys
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 
-from ..config import Components, Motion, Primitives
-from .animation import animate_geometry, parse_geometry, tween_color
+from ..config import Colors, Components, Motion, Primitives
+from .animation import parse_geometry, tween_color
 from .theme import get_dpi_scale, get_work_area
 
 _log = logging.getLogger("encoding_tool.ui.chrome")
@@ -38,6 +43,56 @@ SW_RESTORE = 9
 DWMWA_WINDOW_CORNER_PREFERENCE = 33   # Win11 21H2+
 DWMWCP_ROUND = 2
 HANDLE_ZONE_PX = 6                    # 缩放把手宽度（逻辑像素）
+
+
+class _MARGINS(ctypes.Structure):
+    _fields_ = [
+        ("cxLeftWidth", ctypes.c_int),
+        ("cxRightWidth", ctypes.c_int),
+        ("cyTopHeight", ctypes.c_int),
+        ("cyBottomHeight", ctypes.c_int),
+    ]
+
+
+_win32_types_ready = False
+
+
+def _setup_win32_types():
+    """声明本模块用到的 Win32 调用签名，返回 ``(user32, dwmapi)``。
+
+    64 位下句柄 / LONG_PTR 必须按指针宽度声明：未声明时 ctypes 默认按
+    ``c_int`` 截断返回值（如 ``GetParent`` 返回的 HWND），极端句柄值会
+    被截成无效窗口句柄。``dwmapi`` 在极老系统可能加载失败，由调用方降级。
+    """
+    global _win32_types_ready
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    dwmapi = ctypes.windll.dwmapi
+    if _win32_types_ready:
+        return user32, dwmapi
+    get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+    set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+    get_long.argtypes = [wintypes.HWND, ctypes.c_int]
+    get_long.restype = ctypes.c_ssize_t
+    set_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    set_long.restype = ctypes.c_ssize_t
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    show_async = getattr(user32, "ShowWindowAsync", None)
+    if show_async is not None:
+        show_async.argtypes = [wintypes.HWND, ctypes.c_int]
+        show_async.restype = wintypes.BOOL
+    dwmapi.DwmSetWindowAttribute.argtypes = [
+        wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+    dwmapi.DwmExtendFrameIntoClientArea.argtypes = [wintypes.HWND, ctypes.c_void_p]
+    dwmapi.DwmExtendFrameIntoClientArea.restype = ctypes.c_long
+    _win32_types_ready = True
+    return user32, dwmapi
 
 
 class FramelessWindow:
@@ -103,8 +158,13 @@ class FramelessWindow:
         except Exception:
             pass
         try:
+            user32 = ctypes.windll.user32
+            try:
+                _setup_win32_types()
+            except Exception:
+                pass
             hwnd = int(self.root.winfo_id())
-            parent = ctypes.windll.user32.GetParent(hwnd)
+            parent = user32.GetParent(hwnd)
             return int(parent or hwnd)
         except Exception:
             return 0
@@ -114,17 +174,24 @@ class FramelessWindow:
         if not hwnd:
             return
         user32 = ctypes.windll.user32
+        try:
+            _user32, dwmapi = _setup_win32_types()
+        except Exception:
+            dwmapi = None
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
         # 保证出现在任务栏 / Alt+Tab（WS_POPUP 默认可能被排除）
         try:
-            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_APPWINDOW)
+            style = get_long(hwnd, GWL_EXSTYLE)
+            set_long(hwnd, GWL_EXSTYLE, style | WS_EX_APPWINDOW)
         except Exception:
             pass
+        if dwmapi is None:
+            return
         # Win11 圆角
         try:
-            dwm = ctypes.windll.dwmapi
             pref = ctypes.c_int(DWMWCP_ROUND)
-            dwm.DwmSetWindowAttribute(
+            dwmapi.DwmSetWindowAttribute(
                 hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
                 ctypes.byref(pref), ctypes.sizeof(pref),
             )
@@ -132,18 +199,8 @@ class FramelessWindow:
             pass
         # 扩展 1px DWM 边框，让系统画出窗口投影（无边框窗口默认没有）
         try:
-            class MARGINS(ctypes.Structure):
-                _fields_ = [
-                    ("cxLeftWidth", ctypes.c_int),
-                    ("cxRightWidth", ctypes.c_int),
-                    ("cyTopHeight", ctypes.c_int),
-                    ("cyBottomHeight", ctypes.c_int),
-                ]
-
-            margins = MARGINS(1, 1, 1, 1)
-            ctypes.windll.dwmapi.DwmExtendFrameIntoClientArea(
-                hwnd, ctypes.byref(margins),
-            )
+            margins = _MARGINS(1, 1, 1, 1)
+            dwmapi.DwmExtendFrameIntoClientArea(hwnd, ctypes.byref(margins))
         except Exception:
             pass
 
@@ -239,7 +296,7 @@ class FramelessWindow:
         return self._caption_base_bg(), Components.CAPTION_GLYPH
 
     def _caption_base_bg(self) -> str:
-        return getattr(self, "_caption_bg_cache", "#FFFFFF")
+        return getattr(self, "_caption_bg_cache", Colors.BG_CARD)
 
     def _caption_tween(self, kind: str, target_bg: str, target_fg: str) -> None:
         item = self._caption_btns.get(kind)
@@ -348,6 +405,10 @@ class FramelessWindow:
                 # 同步 ShowWindow 会在 ctypes 释放 GIL 期间同步派发消息并回调
                 # Python，嵌套 Save/RestoreThread 失衡会直接崩掉解释器。
                 user32 = ctypes.windll.user32
+                try:
+                    _setup_win32_types()
+                except Exception:
+                    pass
                 show_async = getattr(user32, "ShowWindowAsync", user32.ShowWindow)
                 show_async(hwnd, SW_MINIMIZE)
                 return
@@ -364,15 +425,22 @@ class FramelessWindow:
         else:
             self.maximize()
 
+    def _apply_rect(self, rect: tuple[int, int, int, int]) -> None:
+        """一次性落位几何 (w, h, x, y)；不做逐帧补间（见模块说明）。"""
+        w, h, x, y = (int(v) for v in rect)
+        try:
+            self.root.geometry(f"{w}x{h}+{x}+{y}")
+        except Exception:
+            _log.debug("设置窗口几何失败", exc_info=True)
+
     def maximize(self) -> None:
         if self.maximized:
             return
         self._restore_rect = parse_geometry(self.root.geometry())
         left, top, right, bottom = get_work_area(self.root)
-        target = (right - left, bottom - top, left, top)
         self.maximized = True
         self._sync_caption_glyph()
-        animate_geometry(self.root, target, duration=0.14, easing="ease_out")
+        self._apply_rect((right - left, bottom - top, left, top))
 
     def restore(self, *, animate: bool = True) -> None:
         if not self.maximized and self._restore_rect is None:
@@ -385,11 +453,8 @@ class FramelessWindow:
             rect = (int((right - left) * 0.86), int((bottom - top) * 0.86),
                     left + int((right - left) * 0.07),
                     top + int((bottom - top) * 0.07))
-        if animate:
-            animate_geometry(self.root, rect, duration=0.14, easing="ease_out")
-        else:
-            w, h, x, y = rect
-            self.root.geometry(f"{w}x{h}+{x}+{y}")
+        # animate 参数保留兼容（旧调用方）；几何动画已移除，始终即时落位
+        self._apply_rect(rect)
 
     # ── 标题栏拖动 ─────────────────────────────────────────────
     def attach_titlebar(self, *widgets) -> None:
@@ -489,24 +554,15 @@ class FramelessWindow:
                     self._restore_rect = parse_geometry(self.root.geometry())
                     self.maximized = True
                     self._sync_caption_glyph()
-                    animate_geometry(
-                        self.root, (work_w, work_h, left, top),
-                        duration=0.12, easing="ease_out",
-                    )
+                    self._apply_rect((work_w, work_h, left, top))
             elif snap == "left":
                 self.maximized = False
                 self._sync_caption_glyph()
-                animate_geometry(
-                    self.root, (work_w // 2, work_h, left, top),
-                    duration=0.12, easing="ease_out",
-                )
+                self._apply_rect((work_w // 2, work_h, left, top))
             elif snap == "right":
                 self.maximized = False
                 self._sync_caption_glyph()
-                animate_geometry(
-                    self.root, (work_w - work_w // 2, work_h, left + work_w // 2, top),
-                    duration=0.12, easing="ease_out",
-                )
+                self._apply_rect((work_w - work_w // 2, work_h, left + work_w // 2, top))
         except Exception:
             _log.debug("贴边生效失败", exc_info=True)
 
@@ -568,14 +624,6 @@ class FramelessWindow:
                 gx, gy = self.root.winfo_pointerx(), self.root.winfo_pointery()
             except Exception:
                 return
-        # 取消进行中的几何动画，避免与手动缩放打架
-        tw = getattr(self.root, "_geom_tween", None)
-        if tw is not None:
-            try:
-                tw.cancel()
-            except Exception:
-                pass
-            self.root._geom_tween = None
         self._handle_zone = zone
         self._resize_start_rect = (w, h, x, y, gx, gy)
         self._resize_last_t = 0.0
@@ -615,9 +663,8 @@ class FramelessWindow:
 
     def _resize_apply_throttled(self, geom: tuple[int, int, int, int]) -> None:
         """≤12.5fps 应用缩放几何：帧间隔内的移动只挂起，尾帧由 after 兜底。"""
-        import time as _time
         self._resize_pending = geom
-        now = _time.monotonic()
+        now = time.monotonic()
         interval = 0.08
         remain = interval - (now - self._resize_last_t)
         if remain <= 0:
@@ -645,8 +692,7 @@ class FramelessWindow:
         if geom is None:
             return
         self._resize_pending = None
-        import time as _time
-        self._resize_last_t = _time.monotonic()
+        self._resize_last_t = time.monotonic()
         try:
             self.root.geometry(f"{geom[0]}x{geom[1]}+{geom[2]}+{geom[3]}")
         except Exception:
@@ -673,13 +719,6 @@ class FramelessWindow:
                 pass
             self._resize_after = None
         self.remove_handles()
-        for attr in ("_geom_tween",):
-            tw = getattr(self.root, attr, None)
-            if tw is not None:
-                try:
-                    tw.cancel()
-                except Exception:
-                    pass
         try:
             from .animation import cancel_all
             cancel_all(self.root)

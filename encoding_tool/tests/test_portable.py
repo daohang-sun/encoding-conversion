@@ -44,6 +44,12 @@ class TestResolvePortableDir(unittest.TestCase):
 
 
 class TestGetUserDir(unittest.TestCase):
+    def setUp(self):
+        config.reset_portable_cache()
+
+    def tearDown(self):
+        config.reset_portable_cache()
+
     def test_env_override_wins(self):
         with tempfile.TemporaryDirectory() as tmp:
             override = Path(tmp) / "custom"
@@ -88,6 +94,29 @@ class TestGetUserDir(unittest.TestCase):
                  mock.patch.object(config.sys, "executable", str(fake_exe)), \
                  mock.patch.dict(os.environ, {"ENCODING_TOOL_DATA_DIR": ""}):
                 self.assertEqual(config.get_user_dir(), app.resolve() / "data")
+
+    def test_portable_probe_runs_once_per_app_dir(self):
+        """判定结果进进程缓存：反复取路径只探测一次（U 盘不重复写探针文件）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp)
+            (app / config.PORTABLE_MARKER).write_text("[portable]\n", encoding="utf-8")
+            calls = []
+            real_resolve = config.resolve_portable_dir
+
+            def counting_resolve(app_dir, probe=config._dir_is_writable):
+                calls.append(app_dir)
+                return real_resolve(app_dir, probe=probe)
+
+            with mock.patch.object(config, "get_app_dir", return_value=app), \
+                 mock.patch.object(config, "resolve_portable_dir", side_effect=counting_resolve), \
+                 mock.patch.dict(os.environ, {"ENCODING_TOOL_DATA_DIR": ""}):
+                first = config.get_portable_dir()
+                second = config.get_portable_dir()
+                third = config.get_user_dir()
+            self.assertEqual(first, app / "data")
+            self.assertEqual(second, first)
+            self.assertEqual(third, first)
+            self.assertEqual(len(calls), 1, "同一 app_dir 只应探测一次")
 
 
 if __name__ == "__main__":

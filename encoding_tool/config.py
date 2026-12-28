@@ -92,8 +92,31 @@ def resolve_portable_dir(app_dir: Path | None, probe=_dir_is_writable) -> Path |
     return data_dir if probe(data_dir) else None
 
 
+_portable_cache: tuple[Path, Path | None] | None = None
+
+
+def reset_portable_cache() -> None:
+    """清空便携判定缓存（切换程序目录 / 测试用）。"""
+    global _portable_cache
+    _portable_cache = None
+
+
 def get_portable_dir() -> Path | None:
-    return resolve_portable_dir(get_app_dir())
+    """便携数据目录（进程内缓存判定结果）。
+
+    判定会创建 data\\ 并写删探针文件，而 get_user_dir() 在读写撤销日志 /
+    最近记录时会被频繁调用；不缓存的话 U 盘上每次取路径都要写一次探针。
+    同一次运行内「程序目录 / 是否可写」不会中途变化，故按 app_dir 缓存。
+    """
+    global _portable_cache
+    app_dir = get_app_dir()
+    if app_dir is None:
+        return None
+    if _portable_cache is not None and _portable_cache[0] == app_dir:
+        return _portable_cache[1]
+    result = resolve_portable_dir(app_dir)
+    _portable_cache = (app_dir, result)
+    return result
 
 
 def get_local_user_dir() -> Path:
@@ -250,7 +273,6 @@ class Motion:
     @classmethod
     def enabled(cls) -> bool:
         """False 时所有补间直接跳到终态（减少动态效果）。"""
-        import os
         env = os.environ.get("ENCODING_TOOL_REDUCE_MOTION", "")
         if env in ("1", "true", "yes"):
             return False
@@ -371,10 +393,10 @@ class Colors:
     BG_HOVER = "#E8E8ED"
     BG_HEADER = Primitives.GREEN_800  # 深墨绿：推荐面板等深色面
     FG_HEADER = "#F7F7F8"             # 深色面上的文字（中性白）
-    HEADER_SUB = "#A7B5AF"
-    TAB_BG = Primitives.GRAY_200
-    TAB_HOVER = "#E2E2E5"
-    INFO_BG = "#EDF3EF"
+    FG_ON_ACCENT = Primitives.WHITE   # 主色 / 深色面上的图标与文字
+    HEADER_TEXT = "#C7D7D0"           # 深墨绿面上的副标题
+    HEADER_MUTED = "#93A9A1"          # 深墨绿面上的说明文字
+    HEADER_TRACK = "#33544B"          # 深墨绿面上的进度条轨道
     FIELD_BG = Primitives.GRAY_100    # 输入框 / 分段控件轨道底色
     SHADOW = "#E4E4E8"                # 卡片底部微阴影
 
@@ -396,14 +418,10 @@ class Colors:
     PRIMARY_SOFT = Primitives.GREEN_50
     PRIMARY_SOFT_FG = Primitives.GREEN_750
     PRIMARY_SOFT_BORDER = Primitives.GREEN_200
-    ACCENT = Primitives.GREEN_600
-    ACCENT_HOVER = Primitives.GREEN_700
 
     # 黄铜点缀（推荐 / 首选小面积强调）
     GOLD = Primitives.GOLD_500
     GOLD_BRIGHT = Primitives.GOLD_300
-    GOLD_SOFT = Primitives.GOLD_50
-    GOLD_BORDER = Primitives.GOLD_100
 
     # 语义色
     SUCCESS = Primitives.GREEN_OK_600
@@ -419,7 +437,6 @@ class Colors:
     # 控件状态
     DISABLED_BG = "#ECECEF"
     DISABLED_FG = Primitives.GRAY_500
-    TREE_STRIPE = Primitives.GRAY_50
     # 行焦点高亮用中性冷灰：与「推荐 / 当前选中的编码方案」的墨绿彻底分开。
     TREE_SELECT = "#E5E5EA"
     TREE_HEADING_BG = Primitives.WHITE

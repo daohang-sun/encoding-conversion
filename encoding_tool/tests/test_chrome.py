@@ -112,6 +112,26 @@ class TestFramelessWindow(unittest.TestCase):
         chrome.shutdown()
         self.assertEqual(chrome._handles, [])
 
+    def test_maximize_and_restore_place_geometry_immediately(self):
+        """最大化 / 还原即时落位（不做逐帧 geometry 补间，避免 Tk 整窗重绘卡顿）。"""
+        from unittest import mock
+        from encoding_tool.ui.theme import get_work_area
+
+        chrome = self._enabled_chrome()
+        self.root.geometry("800x600+100+100")
+        self.root.update_idletasks()
+        left, top, right, bottom = get_work_area(self.root)
+        target = f"{right - left}x{bottom - top}+{left}+{top}"
+        with mock.patch.object(self.root, "geometry", wraps=self.root.geometry) as spy:
+            chrome.maximize()
+            spy.assert_called_with(target)
+            self.assertTrue(chrome.maximized)
+            self.assertFalse(hasattr(self.root, "_geom_tween"),
+                             "不应再创建窗口几何补间")
+            chrome.restore()
+            spy.assert_called_with("800x600+100+100")
+            self.assertFalse(chrome.maximized)
+
     def test_restore_without_maximize_is_noop(self):
         chrome = self._enabled_chrome()
         self.assertFalse(chrome.maximized)
@@ -142,6 +162,24 @@ class TestFramelessWindow(unittest.TestCase):
         if sys.platform != "win32":
             self.assertFalse(chrome.enabled)
             self.assertEqual(chrome._handles, [])
+
+    def test_win32_prototypes_use_pointer_width_types(self):
+        """Win32 调用必须显式声明签名，句柄 / LONG_PTR 按指针宽度返回。"""
+        import ctypes
+        import sys
+        if sys.platform != "win32":
+            self.skipTest("仅 Windows 验证 Win32 签名")
+        from ctypes import wintypes
+        from encoding_tool.ui import chrome as chrome_mod
+
+        user32, dwmapi = chrome_mod._setup_win32_types()
+        self.assertEqual(user32.GetParent.restype, wintypes.HWND)
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        self.assertEqual(get_long.restype, ctypes.c_ssize_t)
+        self.assertEqual(len(get_long.argtypes), 2)
+        self.assertEqual(get_long.argtypes[1], ctypes.c_int)
+        self.assertEqual(dwmapi.DwmSetWindowAttribute.restype, ctypes.c_long)
+        self.assertEqual(dwmapi.DwmExtendFrameIntoClientArea.restype, ctypes.c_long)
 
 
 if __name__ == "__main__":

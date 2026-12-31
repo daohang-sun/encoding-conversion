@@ -106,8 +106,7 @@ cargo test                          # core 单测（编码探测 / 方案打分 
 
 ## 附录：性能切片阶段的实测（2026-12-29，本机 200% DPI，2880×1800 屏）
 
-> 正式版已替换切片入口；`bench_resize.py`、`ime_check.py`、`screenshot.png`、`ime_*.png` 为切片阶段的基准/验证脚本与截图，
-> 其中脚本依赖切片专用的 `RUST_DEMO_BENCH` / `RUST_DEMO_TRACE` 输出，现仅作历史参考。
+> 以下为切片阶段（2026-12-29）的基准结果；相关基准脚本与截图已从仓库移除，数据保留备查。
 
 | 指标 | Tk 绿色版 4.4.0 | Rust + GPUI 切片 |
 |---|---|---|
@@ -119,7 +118,7 @@ cargo test                          # core 单测（编码探测 / 方案打分 
 
 三轮基准帧数 139 / 140 / 139。
 
-中文 IME 验证（切片阶段 `ime_check.py`，真实 Win+Space + `SendInput`）6 项全过：
+中文 IME 验证（切片阶段，真实 Win+Space + `SendInput`）6 项全过：
 
 | # | 断言 | 证据 |
 |---|---|---|

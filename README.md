@@ -41,8 +41,6 @@ py package_portable.py     # 生成便携版 zip 到 ../dist/
 ## 目录
 
 - `rust_demo/` —— 全部源码（`src/core` 核心算法、`src/ui` 界面、`src/text_input.rs` 输入框、`build.rs` 资源脚本、`app.ico` 图标）；详见 `rust_demo/README.md`
-- `docs/` —— 改造方案、规划与交接评审文档
-- `dist/` —— 便携版压缩包（构建产物，不入库）
 
 ## 贡献者
 

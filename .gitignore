@@ -1,8 +1,8 @@
-# PyInstaller 构建产物（可用 packaging/build.py 重新生成）
+# 构建 / 打包产物
 build/
 dist/
 
-# Rust 切片（rust_demo/Cargo.lock 保留，target 不入库）
+# Rust 构建缓存（Cargo.lock 入库，target 不入库）
 rust_demo/target/
 
 # Python

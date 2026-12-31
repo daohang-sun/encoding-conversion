@@ -2,6 +2,9 @@
 build/
 dist/
 
+# Rust 切片（rust_demo/Cargo.lock 保留，target 不入库）
+rust_demo/target/
+
 # Python
 __pycache__/
 *.py[cod]

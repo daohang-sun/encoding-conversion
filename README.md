@@ -44,6 +44,11 @@ py package_portable.py     # 生成便携版 zip 到 ../dist/
 - `docs/` —— 改造方案、规划与交接评审文档
 - `dist/` —— 便携版压缩包（构建产物，不入库）
 
+## 贡献者
+
+- 作者 / 维护：[daohang-sun](https://github.com/daohang-sun)
+- AI 协作开发：[DeepSeek](https://www.deepseek.com)（界面复刻、功能实现与回归测试）
+
 ## 许可证
 
 本项目采用 [MIT](LICENSE) 许可证。
